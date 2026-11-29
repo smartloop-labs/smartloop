@@ -80,7 +80,7 @@ fn test_a_catalog_row_overrides_only_what_it_declares() {
     assert!(spec.thinking_default);
     // Undeclared (absent, null or empty) keeps the seed.
     assert_eq!(spec.model_version, 4);
-    assert_eq!(spec.capabilities, vec![Text, Vision, Thinking]);
+    assert_eq!(spec.capabilities, vec![Text, Vision, Thinking, Tools]);
     assert_eq!(spec.vision_chat_handler.as_deref(), Some("Gemma4ChatHandler"));
 }
 
