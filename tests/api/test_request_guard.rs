@@ -84,6 +84,14 @@ async fn another_sites_request_without_an_origin_is_refused_but_sign_in_redirect
         let followed = send(Method::GET, path, &[host, cross, ("sec-fetch-mode", "navigate")]).await.0;
         assert_ne!(followed, StatusCode::FORBIDDEN, "{path}");
     }
+    // A generated image shown as an <img>, as the desktop app does: read, and
+    // nothing else under that path or by another method.
+    let image = [host, cross, ("sec-fetch-mode", "no-cors"), ("sec-fetch-dest", "image")];
+    let shown = send(Method::GET, "/v1/images/00000000-0000-4000-8000-000000000000.svg", &image).await.0;
+    assert_eq!(shown, StatusCode::NOT_FOUND);
+    assert_eq!(send(Method::POST, "/v1/images/x.svg", &image).await.0, StatusCode::FORBIDDEN);
+    assert_eq!(send(Method::GET, "/v1/images/a/b.svg", &image).await.0, StatusCode::FORBIDDEN);
+    assert_eq!(send(Method::GET, "/v1/images/", &image).await.0, StatusCode::FORBIDDEN);
     // The desktop app's renderer: cors mode, no Origin.
     assert_eq!(send(Method::GET, "/", &[host, cross, ("sec-fetch-mode", "cors")]).await.0, StatusCode::OK);
     // Typed into the address bar.

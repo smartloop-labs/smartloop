@@ -570,6 +570,13 @@ fn is_redirect_target(path: &str) -> bool {
     path == PLATFORM_ROUTE || path == MCP_OAUTH_ROUTE || project_scoped
 }
 
+/// `path` is an image the image tool made (`/v1/images/{name}`).  A client
+/// shows one as the `src` of an image in the markdown it renders, which a
+/// browser fetches from the page's site without an `Origin`.
+fn is_generated_image(path: &str) -> bool {
+    path.strip_prefix("/v1/images/").is_some_and(|name| !name.is_empty() && !name.contains('/'))
+}
+
 impl Guard {
     fn from_settings(cors_origins: &str, allowed_hosts: &str, platform_urls: &[&str]) -> Self {
         let origins = listed(cors_origins);
@@ -612,10 +619,18 @@ impl Guard {
     /// (the fallback for engines that block its POST), or an MCP server's
     /// OAuth redirect. The desktop app's renderer sends
     /// `cors`-mode requests with no `Origin`, so it isn't one.
+    ///
+    /// Reading a generated image is let through as well: the desktop app
+    /// shows one as an `<img>`, which is exactly such a request. It changes
+    /// nothing, its name is one only the tool's reply gives out, and another
+    /// site's page can't read what comes back.
     fn is_cross_site_without_origin(headers: &HeaderMap, path: &str, method: &Method) -> bool {
         let header = |name: &str| headers.get(name).and_then(|v| v.to_str().ok()).unwrap_or_default();
         let (site, mode) = (header("sec-fetch-site"), header("sec-fetch-mode"));
         if site != "cross-site" || mode == "cors" {
+            return false;
+        }
+        if method == Method::GET && is_generated_image(path) {
             return false;
         }
         !(mode == "navigate" && method == Method::GET && is_redirect_target(path))
