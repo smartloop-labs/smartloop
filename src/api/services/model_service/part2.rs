@@ -3460,7 +3460,6 @@ impl ModelService {
         cancelled: Option<CancelEvent>,
         requested_skill: Option<&str>,
         current_date: Option<&str>,
-        documents_as_tool: bool,
     ) -> OrchestrateOutcome {
         let none: OrchestrateOutcome = (None, false, None, None, None, false, None, false);
         tracing::info!(target: LOG, "[orchestrator] entered orchestrate: {:?}", prefix_chars(user_message, 120));
@@ -3790,7 +3789,6 @@ impl ModelService {
                         requested_skill: requested_skill.map(str::to_string),
                         current_date: current_date.map(str::to_string),
                         cancelled: cancelled.clone(),
-                        documents_as_tool,
                     },
                 )
             };

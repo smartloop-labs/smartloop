@@ -101,9 +101,6 @@ pub struct OrchestrateArgs {
     pub cancelled: Option<CancelEvent>,
     pub requested_skill: Option<String>,
     pub current_date: Option<String>,
-    /// The model answering this turn searches the project's documents itself
-    /// (see [`document_tools`]), so they are not retrieved ahead of it.
-    pub documents_as_tool: bool,
 }
 
 /// Result of [`ChatService::orchestrate`]:
@@ -338,7 +335,6 @@ impl ChatService for ModelService {
                 args.cancelled,
                 args.requested_skill.as_deref(),
                 args.current_date.as_deref(),
-                args.documents_as_tool,
             );
         let citations = citations.map(|list| {
             list.into_iter()
@@ -429,8 +425,8 @@ impl ChatService for ModelService {
         // A model that calls tools can draw: the picture is kept here and
         // served to whichever client is showing the answer.
         tools.extend(image_tools::definitions());
-        // The project's documents, once there are too many to put in front
-        // of the model whole: it searches them as it searches the web.
+        // The project's documents, when it has any: the model searches them
+        // as it searches the web.
         let documents = ModelService::searchable_document_names(self);
         if document_tools::offered_for(documents.len()) {
             tools.extend(document_tools::definitions(&documents));
@@ -3186,11 +3182,12 @@ fn stream_chunks_inner(
             orchestrator_context =
                 run_blocking(move || round_svc.image_context_for_round(&round_msg, &round_images)).await;
         }
-        // With the document tools on offer and an answering model that calls
-        // tools, the model searches the project's documents when the question
-        // needs them: they are not retrieved (and read through, a document at
-        // a time) ahead of it.  Any other model still gets them that way.
-        let documents_as_tool = framework_tool_names.iter().any(|n| n == document_tools::DOCUMENT_SEARCH) && {
+        // The project's documents are the model's to search, with the document
+        // tools: nothing retrieves them (or reads through them, a document at
+        // a time) ahead of it.  So a project that has documents is answered
+        // by a model that can: the answer tier's, when that one calls tools.
+        let has_documents = framework_tool_names.iter().any(|n| n == document_tools::DOCUMENT_SEARCH);
+        let documents_as_tool = has_documents && {
             let check = svc.model_client();
             run_blocking(move || takes_client_tools(&*check, Some(ANSWER_TIER))).await
         };
@@ -3220,7 +3217,6 @@ fn stream_chunks_inner(
                 cancelled: Some(cancelled.clone()),
                 requested_skill: requested_skill.clone(),
                 current_date: Some(request_current_date(&request)),
-                documents_as_tool,
             };
             // `bind` carries this request's project into the worker: a thread
             // hop does not copy the binding, and everything the orchestrator
@@ -3877,6 +3873,20 @@ fn stream_chunks_inner(
                 return;
             }
         }
+
+        // A model that calls no tools can't search the project's documents,
+        // and nothing hands them to it: it is told they are there, so it says
+        // what the user can do rather than answer from nothing.
+        let prompt = if has_documents {
+            yield status_event(
+                "documents",
+                "processing",
+                "This model can't read documents. Choose a model that supports tools to use them.",
+            );
+            document_tools::unreachable_note(&prompt)
+        } else {
+            prompt
+        };
 
         // `cancelled` is created earlier (before orchestration) and reused here
         // so the same signal covers both the planning phase and the response.

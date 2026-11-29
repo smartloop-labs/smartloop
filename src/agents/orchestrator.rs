@@ -146,9 +146,6 @@ pub struct ExecuteOptions {
     /// Set when the client goes away; long steps (the document fan-out)
     /// stop at their next check.
     pub cancelled: Option<CancelEvent>,
-    /// The answering model searches the project's documents itself, with the
-    /// document tools: they are not retrieved here ahead of it.
-    pub documents_as_tool: bool,
 }
 
 /// Coordinates plan → run → reason for one user message.
@@ -510,7 +507,6 @@ impl SLPOrchestrator {
         ctx.model_service = options.model_service.clone();
         ctx.conversation_history = options.conversation_history.clone();
         ctx.has_attachments = options.has_attachments;
-        ctx.documents_as_tool = options.documents_as_tool;
         ctx.mcp_tool_contexts = mcp_tool_contexts;
         ctx.enriched = Some(enriched);
         ctx.available_capabilities = options.available_capabilities.clone().unwrap_or_default();

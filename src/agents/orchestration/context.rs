@@ -80,18 +80,16 @@ pub struct OrchestratorContext {
     pub request_carries_files: bool,
     /// The request's cancellation signal, set when the client goes away.
     pub cancelled: Option<CancelEvent>,
-    /// The answering model searches the project's documents itself (see
-    /// `agents::document_tools`), so collect and explore leave them alone.
-    pub documents_as_tool: bool,
 }
 
 impl OrchestratorContext {
     /// The searches collect and explore fan out over: the model service's,
-    /// without the project's documents when the model is to search those
-    /// itself.
+    /// without the project's documents.  Those are the answering model's to
+    /// search, with the document tools (see `agents::document_tools`): they
+    /// are not gathered, or read through, ahead of it.
     pub fn search_service(&self) -> Option<Arc<dyn ExplorerSearchService>> {
         let service = self.model_service.clone()? as Arc<dyn ExplorerSearchService>;
-        Some(if self.documents_as_tool { Arc::new(WithoutDocuments(service)) } else { service })
+        Some(Arc::new(WithoutDocuments(service)))
     }
 
     /// True once the client has gone away.

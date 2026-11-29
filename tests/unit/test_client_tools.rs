@@ -450,8 +450,6 @@ async fn test_the_model_searches_the_documents_and_the_answer_cites_them() {
     let (svc, prompts) = document_rounds(&[DOCUMENT_CALL, "Notice is sixty days (Lease 2024.pdf)."]);
     let events = run(plain_turn(), &svc).await;
 
-    // The documents were left to the model: nothing retrieved them ahead of it.
-    assert_eq!(svc.orchestrate_documents_as_tool.lock().clone(), vec![true]);
     assert_eq!(
         svc.framework_tool_calls.lock().clone(),
         vec![("document_search".to_string(), "{\"query\":\"notice period\"}".to_string())]
@@ -488,17 +486,34 @@ async fn test_an_answer_that_never_searched_cites_nothing() {
 
 #[tokio::test]
 #[serial]
-async fn test_without_the_document_tools_the_documents_are_retrieved_as_before() {
-    // One document, or none: the web tools alone are on offer.
-    let (svc, _) = rounds(&["It says sixty days."]);
-    run(plain_turn(), &svc).await;
-    assert_eq!(svc.orchestrate_documents_as_tool.lock().clone(), vec![false]);
-
-    // A model that calls no tools can't search: it is handed the documents.
-    let (svc, _) = document_rounds(&["unused"]);
+async fn test_a_model_that_calls_no_tools_is_told_it_cant_read_the_documents() {
+    publish_models();
+    let prompts: Arc<Mutex<Vec<String>>> = Arc::default();
+    let seen = prompts.clone();
+    let svc = Arc::new(FakeChatService::with_stream(move |prompt, _| {
+        seen.lock().push(prompt.to_string());
+        Box::new(vec![Ok(chunk("I can't read your documents with this model."))].into_iter())
+    }));
+    *svc.device.label.lock() = Some("ct-plain".to_string());
     *svc.device.native_tools.lock() = false;
+    let names = vec!["Lease 2024.pdf".to_string()];
+    *svc.framework_tools.lock() = document_tools::definitions(&names);
     run(plain_turn(), &svc).await;
-    assert_eq!(svc.orchestrate_documents_as_tool.lock().clone(), vec![false]);
+
+    let svc_prompts = prompts.clone();
+    let prompts = prompts.lock().clone();
+    let answered = prompts.last().expect("the model was asked");
+    assert!(!answered.starts_with("<slp_tools>"), "no tools for a model that calls none");
+    assert!(answered.contains("this model can't read"), "{answered}");
+    assert!(answered.contains("supports tools"), "{answered}");
+    assert!(svc.framework_tool_calls.lock().is_empty());
+
+    // With no documents in the project there is nothing to say.
+    let asked = prompts.len();
+    svc.framework_tools.lock().clear();
+    run(plain_turn(), &svc).await;
+    let later: Vec<String> = svc_prompts.lock().iter().skip(asked).cloned().collect();
+    assert!(later.iter().all(|p| !p.contains("can't read")), "{later:?}");
 }
 
 #[test]

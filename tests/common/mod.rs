@@ -2903,8 +2903,6 @@ pub mod api_chat {
         pub framework_tool_calls: Mutex<Vec<(String, String)>>,
         /// The sources a document tool's result comes back with.
         pub framework_tool_citations: Mutex<Vec<CitationDict>>,
-        /// `documents_as_tool` of every `orchestrate`.
-        pub orchestrate_documents_as_tool: Mutex<Vec<bool>>,
     }
 
     impl Default for FakeChatService {
@@ -2935,7 +2933,6 @@ pub mod api_chat {
                 framework_tools: Mutex::new(Vec::new()),
                 framework_tool_calls: Mutex::new(Vec::new()),
                 framework_tool_citations: Mutex::new(Vec::new()),
-                orchestrate_documents_as_tool: Mutex::new(Vec::new()),
             }
         }
     }
@@ -2988,7 +2985,6 @@ pub mod api_chat {
         }
         fn orchestrate(&self, args: OrchestrateArgs) -> anyhow::Result<OrchestrateOutcome> {
             self.orchestrate_calls.lock().push(args.user_message);
-            self.orchestrate_documents_as_tool.lock().push(args.documents_as_tool);
             Ok(self.orchestrate_outcome.lock().clone())
         }
         fn get_project_id(&self) -> Option<String> {

@@ -3,10 +3,11 @@
 //!
 //! The pair mirrors [`web_tools`](crate::agents::web_tools): one finds the
 //! passages that answer a question, the other reads a document the model has
-//! the name of.  They are offered when the project has more than one document
-//! and the answering model calls tools; the turn then skips the retrieval the
-//! framework otherwise does ahead of the model, and the model looks things up
-//! when the question needs them.
+//! the name of.  They are how a model gets at the documents: nothing retrieves
+//! them ahead of it, so a project with documents wants a model that calls
+//! tools, and the model looks things up when the question needs them.  A model
+//! that calls none is told the documents are there and that it can't read
+//! them (see [`unreachable_note`]).
 //!
 //! Both come back with the citations for what they returned, which the chat
 //! endpoint checks against the finished answer and sends on like any other
@@ -23,9 +24,6 @@ pub const DOCUMENT_SEARCH: &str = "document_search";
 /// The read tool's name, as the model calls it.
 pub const DOCUMENT_READ: &str = "document_read";
 
-/// A project with this many documents or fewer is small enough to be put in
-/// front of the model whole; past it the model searches.
-pub const WHOLE_PROJECT_DOCUMENTS: usize = 1;
 /// Characters of a document one `document_read` call gives back; the rest is
 /// had with `start`.
 pub const PAGE: usize = 12_000;
@@ -34,7 +32,22 @@ const NAMED: usize = 30;
 
 /// Whether a project of `documents` indexed documents gets the tools.
 pub fn offered_for(documents: usize) -> bool {
-    documents > WHOLE_PROJECT_DOCUMENTS
+    documents > 0
+}
+
+/// What a model that calls no tools is told of a project's documents, added
+/// to its system prompt: they are there, it can't read them, and what the
+/// user can do about it.  Without it the model answers a question about a
+/// file from nothing, or says there is no file.
+pub const UNREACHABLE_NOTE: &str = "DOCUMENTS: The user has documents in this project, but this model can't read     them: reading documents takes a model that supports tools. If the user asks about their documents or files,     say so plainly and tell them to choose a model marked as supporting documents, then ask again. Don't guess at     what the documents say.";
+
+/// `prompt` (the flattened turn, opening with its `<system>` block) with
+/// [`UNREACHABLE_NOTE`] added to the end of that block.
+pub fn unreachable_note(prompt: &str) -> String {
+    match prompt.find("</system>") {
+        Some(at) => format!("{}\n{}{}", &prompt[..at], UNREACHABLE_NOTE, &prompt[at..]),
+        None => format!("<system>{UNREACHABLE_NOTE}</system>\n{prompt}"),
+    }
 }
 
 /// The search tool, as offered to the model of a project holding `names`.
@@ -297,9 +310,17 @@ mod tests {
     }
 
     #[test]
-    fn the_tools_are_offered_past_one_document() {
-        assert!(!offered_for(0) && !offered_for(1));
-        assert!(offered_for(2) && offered_for(40));
+    fn the_tools_are_offered_to_a_project_with_documents() {
+        assert!(!offered_for(0));
+        assert!(offered_for(1) && offered_for(40));
+    }
+
+    #[test]
+    fn a_model_that_cant_search_is_told_the_documents_are_there() {
+        let prompt = unreachable_note("<system>Be helpful.</system>\n<user>what does the lease say?</user>");
+        assert!(prompt.starts_with("<system>Be helpful.\nDOCUMENTS: The user has documents in this project, but"));
+        assert!(prompt.contains("supports tools") && prompt.ends_with("</system>\n<user>what does the lease say?</user>"));
+        assert!(unreachable_note("<user>hi</user>").starts_with("<system>DOCUMENTS: "));
     }
 
     #[test]

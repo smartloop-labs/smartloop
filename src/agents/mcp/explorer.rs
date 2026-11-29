@@ -301,10 +301,10 @@ pub trait ExplorerSearchService: Send + Sync {
     ) -> anyhow::Result<Vec<DocumentChunk>>;
 }
 
-/// A search service whose document search finds nothing: the model answering
-/// the turn has the document tools and looks the documents up itself, so they
-/// are not gathered ahead of it.  Feedback and workspace files are searched as
-/// ever.
+/// A search service whose document search finds nothing: the project's
+/// documents are the answering model's to look up, with the document tools,
+/// so they are not gathered ahead of it.  Feedback and workspace files are
+/// searched as ever.
 pub struct WithoutDocuments(pub Arc<dyn ExplorerSearchService>);
 
 impl ExplorerSearchService for WithoutDocuments {
