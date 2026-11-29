@@ -2780,6 +2780,8 @@ pub mod api_chat {
         pub native_tools: Mutex<bool>,
         /// `response_model_label`; `None` answers `"sl-mini"`.
         pub label: Mutex<Option<String>>,
+        /// `unavailable_model`: why the selected model can't run.
+        pub unavailable: Mutex<Option<String>>,
     }
 
     impl FakeDevice {
@@ -2793,6 +2795,10 @@ pub mod api_chat {
     }
 
     impl LocalModelService for FakeDevice {
+        fn unavailable_model(&self) -> Option<String> {
+            self.unavailable.lock().clone()
+        }
+
         fn generate_completion(
             &self,
             prompt: &str,
@@ -2903,6 +2909,12 @@ pub mod api_chat {
         pub framework_tool_calls: Mutex<Vec<(String, String)>>,
         /// The sources a document tool's result comes back with.
         pub framework_tool_citations: Mutex<Vec<CitationDict>>,
+        /// `connection_tools()`: the tools of the user's connections.
+        pub connection_tools: Mutex<Vec<serde_json::Value>>,
+        /// `connections_as_tools` of every `orchestrate`.
+        pub orchestrate_connections: Mutex<Vec<bool>>,
+        /// The text of every `draw_written_images`.
+        pub drawn: Mutex<Vec<String>>,
     }
 
     impl Default for FakeChatService {
@@ -2917,6 +2929,7 @@ pub mod api_chat {
                     unload_embedding_calls: Mutex::new(0),
                     native_tools: Mutex::new(false),
                     label: Mutex::new(None),
+                    unavailable: Mutex::new(None),
                 }),
                 orchestrate_outcome: Mutex::new(OrchestrateOutcome::default()),
                 orchestrate_calls: Mutex::new(Vec::new()),
@@ -2933,6 +2946,9 @@ pub mod api_chat {
                 framework_tools: Mutex::new(Vec::new()),
                 framework_tool_calls: Mutex::new(Vec::new()),
                 framework_tool_citations: Mutex::new(Vec::new()),
+                connection_tools: Mutex::new(Vec::new()),
+                orchestrate_connections: Mutex::new(Vec::new()),
+                drawn: Mutex::new(Vec::new()),
             }
         }
     }
@@ -2984,6 +3000,7 @@ pub mod api_chat {
             String::new()
         }
         fn orchestrate(&self, args: OrchestrateArgs) -> anyhow::Result<OrchestrateOutcome> {
+            self.orchestrate_connections.lock().push(args.connections_as_tools);
             self.orchestrate_calls.lock().push(args.user_message);
             Ok(self.orchestrate_outcome.lock().clone())
         }
@@ -3045,6 +3062,19 @@ pub mod api_chat {
         }
         fn framework_tools(&self) -> Vec<serde_json::Value> {
             self.framework_tools.lock().clone()
+        }
+        fn connection_tools(&self) -> Vec<serde_json::Value> {
+            self.connection_tools.lock().clone()
+        }
+        /// Each picture written into `text` becomes `![Image](drawn)`.
+        fn draw_written_images(&self, text: &str) -> String {
+            self.drawn.lock().push(text.to_string());
+            let dir = tempfile::tempdir().unwrap();
+            let drawn = smartloop::agents::image_tools::drawn(text, dir.path(), 1);
+            match (drawn.find("![Image]("), drawn.find(".svg)")) {
+                (Some(start), Some(end)) => format!("{}![Image](drawn){}", &drawn[..start], &drawn[end + 5..]),
+                _ => drawn,
+            }
         }
         fn run_framework_tool(&self, name: &str, arguments: &str, said: Box<dyn Fn(&str) + Send + Sync>) -> String {
             self.framework_tool_calls.lock().push((name.to_string(), arguments.to_string()));

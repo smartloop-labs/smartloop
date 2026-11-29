@@ -662,6 +662,21 @@ impl ModelHostService for ModelHostServicer {
         Ok(Response::new(pb::StringReply { value }))
     }
 
+    async fn unavailable_model(
+        &self,
+        request: Request<pb::ModelLabelRequest>,
+    ) -> Result<Response<pb::StringReply>, Status> {
+        let request = request.into_inner();
+        let local_only = request.local_only;
+        let value = self
+            .unary(request.project_id, move |client| {
+                let _scope = local_only_scope(local_only);
+                client.unavailable_model()
+            })
+            .await?;
+        Ok(Response::new(pb::StringReply { value: value.unwrap_or_default() }))
+    }
+
     async fn count_tokens(
         &self,
         request: Request<pb::CountTokensRequest>,

@@ -26,6 +26,7 @@ use parking_lot::{Condvar, Mutex, RwLock};
 use regex::Regex;
 use serde_json::{Map, Value, json};
 
+use crate::agents::connection_tools;
 use crate::agents::document_tools;
 use crate::agents::hybrid_executor::LLMExecutor;
 use crate::agents::orchestration::model_router::{
@@ -1969,6 +1970,26 @@ impl ModelService {
     pub fn fit_shortfall_detail(&self) -> Option<String> {
         let (needed_gb, free_gb) = (*self.last_fit_shortfall.lock())?;
         Some(format!("needs ~{needed_gb:.1}GB, {free_gb:.1}GB free"))
+    }
+
+    /// What to tell the user when the one model they selected can't run here,
+    /// or `None` when it can (or when the selection isn't one local model).
+    ///
+    /// Asked before a turn starts.  Answering on the default model instead
+    /// reads as the chosen model doing badly, and the status line that named
+    /// the switch is easy to miss; the user picked this model, so they are
+    /// told why it can't run and what to do about it.  It loads the model
+    /// when it fits, which the turn was about to do.
+    pub fn selected_model_unavailable(&self) -> Option<String> {
+        let ws_model = self.pinned_model(None)?;
+        if ws_model.is_remote() || self.remote_device().is_some() {
+            return None;
+        }
+        if self.pinned_llm(None).is_some() {
+            return None;
+        }
+        let skip = self.last_capability_skip()?;
+        unavailable_message(&skip, self.fit_shortfall_detail().as_deref())
     }
 
     /// `_evict_capability_models(keep)` through the test seam.
@@ -4502,5 +4523,29 @@ Search query:"
             self.response_router()
                 .emit_model_fallback(capability, llm.as_ref(), Some(Self::RESPONSE_PURPOSE));
         }
+    }
+}
+
+/// How a model that can't run is put to the user: what is wrong, the figures
+/// when there are any, and what they can do.  `None` for a model that only
+/// isn't downloaded yet, which the default model covers for meanwhile.
+pub fn unavailable_message(skip: &CapabilitySkipReason, shortfall: Option<&str>) -> Option<String> {
+    let model = crate::constants::display_model_name(&skip.model_name);
+    match skip.cause.as_str() {
+        "memory" | "faulted" => {
+            let figures = skip
+                .detail
+                .as_deref()
+                .or(shortfall)
+                .filter(|d| !d.is_empty())
+                .map(|d| format!(" ({d})"))
+                .unwrap_or_default();
+            Some(format!(
+                "**{model} doesn't fit in this computer's memory**{figures}. Choose a smaller model, or close other \
+                 apps to free memory and try again."
+            ))
+        }
+        "error" => Some(format!("**{model} could not be loaded.** Choose another model, or try again.")),
+        _ => None,
     }
 }

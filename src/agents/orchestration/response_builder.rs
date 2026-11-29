@@ -32,6 +32,10 @@ use crate::llms::BaseLLM;
 /// Python logger name of this module.
 pub const LOGGER: &str = "smartloop.agents.orchestration.response_builder";
 
+/// The name a plan gives the step that only hands the request on to the
+/// answering model.
+const CONVERSATION_TOOL: &str = "conversation";
+
 /// ```` ```tool_code ```` / ```` ```mcp ```` fenced blocks are intermediate
 /// execution directives consumed by the DAG.  Module-level because the skill
 /// processor strips them from skill bodies too, for the same reason: they must
@@ -275,7 +279,16 @@ impl ResponseBuilder {
 
         let mut context_parts: Vec<String> = Vec::new();
 
-        let tool_context = Self::strip_tool_code_blocks(tool_context);
+        let mut tool_context = Self::strip_tool_code_blocks(tool_context);
+        // A plan of one conversation step ran no tool: what it "returned" is
+        // the request, handed on for the answering model.  Given back as tool
+        // data the model is told to answer from that alone, and says it was
+        // given nothing to answer with.
+        let only_conversation =
+            !tool_names_used.is_empty() && tool_names_used.iter().all(|name| name == CONVERSATION_TOOL);
+        if only_conversation && tool_context.trim() == ctx.user_message.trim() {
+            tool_context.clear();
+        }
 
         if !tool_context.is_empty() {
             context_parts.push(tool_context.clone());
@@ -392,7 +405,7 @@ impl ResponseBuilder {
         // model's own generated answer, not external tool output.  Don't frame
         // it as "live data returned by an external tool" or the final response
         // leaks that framing (e.g. "Based on the tool's data, ...").
-        let has_tool_results = !tool_context.is_empty() && !is_conversation;
+        let has_tool_results = !tool_context.is_empty() && !is_conversation && !only_conversation;
 
         // Frame on the DOCUMENT citations only.  Web results are live pages,
         // not indexed documents, and the document framing actively destroys
@@ -710,6 +723,22 @@ mod tests {
         let result =
             builder().build(&mut ctx, &SearchContext::default(), &[], None, "", None, true, false);
         assert!(!result.handled);
+    }
+
+    #[test]
+    fn the_request_a_conversation_step_hands_on_is_not_tool_data() {
+        let mut ctx = OrchestratorContext::new("draw a diagram", vec![], vec![], "/work");
+        let names = vec!["conversation".to_string()];
+        let result =
+            builder().build(&mut ctx, &SearchContext::default(), &names, None, "draw a diagram", None, false, false);
+        let content = result.content.unwrap_or_default();
+        assert!(!content.contains("TOOL DATA") && !content.contains("draw a diagram"), "{content}");
+
+        // What a step before it gathered still goes on, unframed.
+        let gathered = "[read]: the notes";
+        let result = builder().build(&mut ctx, &SearchContext::default(), &names, None, gathered, None, false, false);
+        let content = result.content.unwrap_or_default();
+        assert!(content.contains(gathered) && !content.contains("TOOL DATA"), "{content}");
     }
 
     #[test]

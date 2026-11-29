@@ -1,7 +1,7 @@
 //! The framework's image tool: `image_create`.
 //!
 //! A model that calls tools draws: it writes the picture as SVG (a diagram,
-//! a chart, an icon, an illustration), and the tool keeps it and answers with
+//! a chart, an icon, an illustration, a whole poster), and the tool keeps it and answers with
 //! where it is.  Every client gets it from here, like the web and document
 //! tools (see [`web_tools`](crate::agents::web_tools)): the picture is served
 //! by this API (`GET /v1/images/{name}`), so the address the tool returns is
@@ -14,6 +14,8 @@
 
 use std::path::{Path, PathBuf};
 
+use once_cell::sync::Lazy;
+use regex::Regex;
 use serde_json::{json, Value};
 use uuid::Uuid;
 
@@ -32,9 +34,9 @@ pub fn image_create_tool() -> Value {
         "type": "function",
         "function": {
             "name": IMAGE_CREATE,
-            "description": "Create an image and show it to the user: a diagram, flowchart, chart, icon, logo or \
-                            illustration, drawn as SVG. Give the complete SVG markup, with a viewBox and sizes that \
-                            fit what it shows. Returns the markdown that displays the image; put that markdown in \
+            "description": "Create an image and show it to the user: a diagram, flowchart, chart, icon, logo, \
+                            illustration, or a whole poster, banner or infographic with its text laid out, drawn as \
+                            SVG. Give the complete SVG markup, with a viewBox and sizes that fit what it shows. Returns the markdown that displays the image; put that markdown in \
                             your answer where the image belongs.",
             "parameters": {
                 "type": "object",
@@ -63,10 +65,11 @@ pub fn is_image_tool(name: &str) -> bool {
 pub fn guidance(ours: &[String]) -> Option<String> {
     ours.iter().any(|n| n == IMAGE_CREATE).then(|| {
         format!(
-            "IMAGES: You can make images. When the user asks for a diagram, chart, icon, logo or drawing, or one \
-             would explain the answer better than words, call the `{IMAGE_CREATE}` tool with the SVG and put the \
-             markdown it returns in your answer. Never paste raw SVG into the answer, and never say you can't \
-             create images."
+            "IMAGES: You can make images. When the user asks for a diagram, chart, icon, logo, drawing, poster, \
+             banner or infographic, or one would explain the answer better than words, call the `{IMAGE_CREATE}` \
+             tool with the SVG and put the markdown it returns in your answer. Draw from what you know and what \
+             the conversation holds: look something up first only when the image needs facts you don't have. Never \
+             paste raw SVG into the answer, and never say you can't create images."
         )
     })
 }
@@ -103,9 +106,25 @@ pub fn markup(svg: &str) -> Result<String, String> {
     if end < start {
         return Err("Error: `svg` isn't complete SVG markup; it must run from <svg ...> to </svg>.".to_string());
     }
-    let mut body = svg[start..end + "</svg>".len()].to_string();
+    let body = svg[start..end + "</svg>".len()].to_string();
     if body.len() > MAX_BYTES {
         return Err(format!("Error: the SVG is too large ({} KB); draw it in under {} KB.", body.len() / 1024, MAX_BYTES / 1024));
+    }
+    // A model's slips that leave it unreadable to anything that shows it,
+    // put right; what is still not XML goes back to the model to redo.
+    let mut body = repaired(&body);
+    if let Err(why) = well_formed(&body) {
+        return Err(format!(
+            "Error: the SVG isn't well-formed XML, so it can't be shown ({why}). Write it again: quote every \
+             attribute value, write & as &amp; and < as &lt; in text, and close every element."
+        ));
+    }
+    // A picture with a viewBox and no size has a shape but no size of its
+    // own: a page that sizes its box to the picture gives it none, and it
+    // doesn't show.  The viewBox's size is the one it was drawn at.
+    let tag_end = body.find('>').unwrap_or(body.len());
+    if let Some((width, height)) = unsized_view_box(&body[..tag_end]) {
+        body.insert_str("<svg".len(), &format!(" width=\"{width}\" height=\"{height}\""));
     }
     // A file with no namespace is XML, not a picture, to whatever opens it.
     let tag_end = body.find('>').unwrap_or(body.len());
@@ -113,6 +132,82 @@ pub fn markup(svg: &str) -> Result<String, String> {
         body.insert_str("<svg".len(), " xmlns=\"http://www.w3.org/2000/svg\"");
     }
     Ok(body)
+}
+
+/// `svg` with the slips a model makes most put right: a bare `&` in text
+/// ("Models & Tools") and an attribute value left unquoted (`x=-45`).
+fn repaired(svg: &str) -> String {
+    static BARE_AMPERSAND: Lazy<Regex> = Lazy::new(|| Regex::new(r"&(#[0-9]+;|#[xX][0-9a-fA-F]+;|[A-Za-z][A-Za-z0-9]*;)?").unwrap());
+    static TAG: Lazy<Regex> = Lazy::new(|| Regex::new(r#"<[A-Za-z](?:[^<>"']|"[^"]*"|'[^']*')*>"#).unwrap());
+    static UNQUOTED: Lazy<Regex> = Lazy::new(|| Regex::new(r#"(\s[A-Za-z_:][-A-Za-z0-9_:.]*)=([^\s"'=<>/`]+)"#).unwrap());
+    let svg = BARE_AMPERSAND.replace_all(svg, |found: &regex::Captures| match found.get(1) {
+        Some(_) => found[0].to_string(),
+        None => "&amp;".to_string(),
+    });
+    TAG.replace_all(&svg, |tag: &regex::Captures| {
+        // Quoted values are set aside, so only what was left bare is quoted.
+        let mut out = String::with_capacity(tag[0].len() + 8);
+        let mut rest = &tag[0];
+        while let Some(at) = rest.find(['"', '\'']) {
+            let quote = rest[at..].chars().next().unwrap_or('"');
+            let end = rest[at + 1..].find(quote).map_or(rest.len(), |end| at + 1 + end + 1);
+            out.push_str(&UNQUOTED.replace_all(&rest[..at], "$1=\"$2\""));
+            out.push_str(&rest[at..end]);
+            rest = &rest[end..];
+        }
+        out.push_str(&UNQUOTED.replace_all(rest, "$1=\"$2\""));
+        out
+    })
+    .into_owned()
+}
+
+/// Whether `svg` is XML a browser will draw, or what is wrong with it.
+fn well_formed(svg: &str) -> Result<(), String> {
+    let mut reader = quick_xml::Reader::from_str(svg);
+    let mut depth = 0usize;
+    loop {
+        let at = reader.buffer_position();
+        let line = || svg[..(at as usize).min(svg.len())].matches('\n').count() + 1;
+        match reader.read_event() {
+            Err(e) => return Err(format!("line {}: {e}", line())),
+            Ok(quick_xml::events::Event::Eof) if depth > 0 => return Err("an element is never closed".to_string()),
+            Ok(quick_xml::events::Event::Eof) => return Ok(()),
+            Ok(quick_xml::events::Event::Start(tag)) => {
+                depth += 1;
+                if let Some(e) = tag.attributes().find_map(Result::err) {
+                    return Err(format!("line {}: {e}", line()));
+                }
+            }
+            Ok(quick_xml::events::Event::Empty(tag)) => {
+                if let Some(e) = tag.attributes().find_map(Result::err) {
+                    return Err(format!("line {}: {e}", line()));
+                }
+            }
+            Ok(quick_xml::events::Event::End(_)) => depth = depth.saturating_sub(1),
+            Ok(_) => {}
+        }
+    }
+}
+
+/// The width and height of the viewBox of an `<svg …` tag that sets neither
+/// itself.
+fn unsized_view_box(tag: &str) -> Option<(f64, f64)> {
+    let lower = tag.to_ascii_lowercase();
+    let attribute = |name: &str| {
+        let at = lower.match_indices(name).find(|(at, _)| lower[..*at].ends_with(char::is_whitespace))?.0;
+        let value = lower[at + name.len()..].trim_start().strip_prefix('=')?.trim_start();
+        let quote = value.chars().next().filter(|c| *c == '"' || *c == '\'')?;
+        value[1..].split(quote).next()
+    };
+    if attribute("width").is_some() || attribute("height").is_some() {
+        return None;
+    }
+    let numbers: Vec<f64> =
+        attribute("viewbox")?.split(|c: char| c.is_whitespace() || c == ',').filter(|n| !n.is_empty()).map(str::parse).collect::<Result<_, _>>().ok()?;
+    match numbers[..] {
+        [_, _, width, height] if width > 0.0 && height > 0.0 && width.is_finite() && height.is_finite() => Some((width, height)),
+        _ => None,
+    }
 }
 
 /// Where the framework keeps the images it made: `<home>/images`.
@@ -164,6 +259,100 @@ pub fn run(arguments: &str, dir: &Path, port: u16) -> String {
     }
 }
 
+/// The pictures a model wrote into its answer (`<svg>…</svg>`, in a code
+/// fence or bare) instead of calling the tool, which a small one does however
+/// it is told: each `(start, end)` in `text`, its fence included.  One that
+/// isn't closed yet isn't there.
+fn written_pictures(text: &str) -> Vec<(usize, usize)> {
+    let lower = text.to_ascii_lowercase();
+    let mut found = Vec::new();
+    let mut from = 0;
+    while let Some(at) = lower[from..].find("<svg").map(|at| at + from) {
+        let Some(close) = lower[at..].find("</svg>").map(|close| at + close + "</svg>".len()) else { break };
+        let (mut start, mut end) = (at, close);
+        // The fence it sits in, when it is all the fence holds: "```svg".
+        let before = text[..at].trim_end();
+        let line = before.rfind('\n').map_or(0, |n| n + 1);
+        let opener = &before[line..];
+        let after = text[close..].trim_start();
+        if opener.starts_with("```") && !opener[3..].contains(char::is_whitespace) && after.starts_with("```") {
+            start = line;
+            end = text.len() - after.len() + 3;
+        }
+        found.push((start, end));
+        from = end;
+    }
+    found
+}
+
+/// How much of an answer still being written can be shown: up to a picture
+/// the model is writing into it, or the tail that may be the start of one,
+/// which [`drawn`] turns into the image once it is whole.
+pub fn showable_end(text: &str) -> usize {
+    let lower = text.to_ascii_lowercase();
+    let mut end = text.len();
+    if let Some(at) = lower.find("<svg") {
+        end = at;
+        // With the fence that opens it.
+        let before = text[..at].trim_end();
+        let line = before.rfind('\n').map_or(0, |n| n + 1);
+        if before[line..].starts_with("```") {
+            end = line;
+        }
+    } else if let Some(at) = lower.rfind('<').filter(|&at| "<svg".starts_with(&lower[at..])) {
+        end = at;
+    }
+    // The markdown that shows an image goes out whole: half of it is text a
+    // client can't draw, so the answer blinks empty until the rest arrives.
+    if let Some(at) = text[..end].rfind("![").filter(|&at| !text[at..end].contains(')') && !text[at..end].contains('\n')) {
+        end = at;
+    } else if text[..end].ends_with('!') {
+        end -= 1;
+    }
+    // A fence whose first line isn't whole may be one: "```sv".
+    let shown = &text[..end];
+    let line = shown.rfind('\n').map_or(0, |n| n + 1);
+    let last = shown[line..].trim_end();
+    let rest = last.trim_start_matches('`');
+    let ticks = last.len() - rest.len();
+    let may_open = match ticks {
+        0 => false,
+        1 | 2 => rest.is_empty(),
+        _ => rest.chars().all(|c| c.is_ascii_alphanumeric()),
+    };
+    if may_open && (end == text.len() || text[end..].trim_start().to_ascii_lowercase().starts_with("<svg")) {
+        return line + (shown[line..].len() - shown[line..].trim_start().len());
+    }
+    end
+}
+
+/// `text` with each picture the model wrote into it kept in `dir` and shown
+/// in its place, as the tool would have had it shown.  One that can't be kept
+/// is left as written.
+pub fn drawn(text: &str, dir: &Path, port: u16) -> String {
+    let pictures = written_pictures(text);
+    if pictures.is_empty() {
+        return text.to_string();
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut at = 0;
+    for (start, end) in pictures {
+        let Some(name) = markup(&text[start..end]).ok().and_then(|svg| save(dir, &svg).ok()) else { continue };
+        out.push_str(text[at..start].trim_end());
+        if !out.is_empty() {
+            out.push_str("\n\n");
+        }
+        out.push_str(&format!("![Image]({})", image_url(&name, port)));
+        at = end;
+        if !text[at..].trim().is_empty() {
+            out.push_str("\n\n");
+            at += text[at..].len() - text[at..].trim_start().len();
+        }
+    }
+    out.push_str(&text[at..]);
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -173,12 +362,97 @@ mod tests {
     #[test]
     fn a_call_gives_its_svg_and_title() {
         let (svg, title) = create_args(&json!({"svg": CIRCLE, "title": " A circle "}).to_string()).unwrap();
-        assert!(svg.starts_with(r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 10 10">"#), "{svg}");
+        assert!(svg.starts_with(r#"<svg xmlns="http://www.w3.org/2000/svg" width="10" height="10" viewBox="0 0 10 10">"#), "{svg}");
         assert!(svg.ends_with("</svg>"));
         assert_eq!(title, "A circle");
         assert_eq!(create_args(&json!({"svg": CIRCLE}).to_string()).unwrap().1, "Image");
         assert!(create_args("{}").unwrap_err().contains("no `svg` given"));
         assert!(create_args("{oops").unwrap_err().contains("aren't valid JSON"));
+    }
+
+    #[test]
+    fn a_picture_with_no_size_takes_its_view_box() {
+        let sized = |tag: &str| markup(&format!("{tag}<path stroke-width=\"2\"/></svg>")).unwrap();
+        assert!(sized(r#"<svg viewBox="0 0 400 500" xmlns="http://www.w3.org/2000/svg">"#).starts_with(r#"<svg width="400" height="500" viewBox"#));
+        assert!(sized("<svg xmlns='x' viewBox='0,0, 12.5 8'>").starts_with(r#"<svg width="12.5" height="8" "#));
+        // One that sets a size keeps it, and one with nothing to go by is left.
+        for tag in [
+            r#"<svg xmlns="x" viewBox="0 0 400 500" width="100%">"#,
+            r#"<svg xmlns="x" viewBox="0 0 400 500" height="50">"#,
+            r#"<svg xmlns="x">"#,
+            r#"<svg xmlns="x" viewBox="0 0 0 500">"#,
+            r#"<svg xmlns="x" viewBox="0 0 wide 500">"#,
+            r#"<svg xmlns="x" stroke-width="2">"#,
+        ] {
+            assert!(sized(tag).starts_with(tag), "{tag}");
+        }
+    }
+
+    #[test]
+    fn a_picture_written_into_the_answer_is_drawn() {
+        let dir = tempfile::tempdir().unwrap();
+        let shown = |text: &str| drawn(text, dir.path(), 7);
+        let image = |text: &str| {
+            let at = text.find("![Image](http://127.0.0.1:7/v1/images/").expect(text);
+            let name = &text[at + "![Image](http://127.0.0.1:7/v1/images/".len()..][..40];
+            assert!(is_image_name(name), "{name}");
+            std::fs::read_to_string(dir.path().join(name)).unwrap()
+        };
+
+        let fenced = shown(&format!("Here it is.\n\n```svg\n{CIRCLE}\n```\n\nIt is a circle."));
+        assert!(fenced.starts_with("Here it is.\n\n![Image](") && fenced.ends_with(")\n\nIt is a circle."), "{fenced}");
+        assert!(!fenced.contains("```") && !fenced.contains("<svg"), "{fenced}");
+        assert!(image(&fenced).contains("<circle"));
+
+        let bare = shown(&format!("{CIRCLE}\nDone."));
+        assert!(bare.starts_with("![Image](") && bare.ends_with(")\n\nDone."), "{bare}");
+        let alone = shown(&format!("```xml\n{CIRCLE}\n```"));
+        assert!(alone.starts_with("![Image](") && alone.ends_with(')'), "{alone}");
+
+        // Nothing to draw, or not all there: as written.
+        for text in ["No picture.", "```svg\n<svg viewBox=\"0 0 1 1\"><rect", "a < b ``` c"] {
+            assert_eq!(shown(text), text);
+        }
+        // A fence that holds more than the picture keeps its fence.
+        let mixed = shown(&format!("```html\n<p>hi</p>\n{CIRCLE}\n```"));
+        assert!(mixed.starts_with("```html\n<p>hi</p>\n\n![Image]("), "{mixed}");
+    }
+
+    #[test]
+    fn a_picture_being_written_is_held_back() {
+        assert_eq!(showable_end("Here it is."), 11);
+        assert_eq!(showable_end("Here it is.\n\n```svg\n<svg viewBox"), 13);
+        assert_eq!(showable_end("Here it is.\n\n```"), 13, "may open a picture's fence");
+        assert_eq!(showable_end("Here it is.\n\n```sv"), 13);
+        assert_eq!(showable_end("Here it is.\n<sv"), 12);
+        assert_eq!(showable_end("Here it is.\n<svg"), 12);
+        // Code that isn't a picture shows once its fence's first line is whole.
+        assert_eq!(showable_end("Run:\n```bash\nls"), 15);
+        assert_eq!(showable_end("a < b and `x`"), 13);
+        // The image's markdown shows once it is whole.
+        assert_eq!(showable_end("Here: ![Image](http://127.0.0.1:1/v1/im"), 6);
+        assert_eq!(showable_end("Here: !"), 6);
+        assert_eq!(showable_end("Here: ![Image](http://x/a.svg) and"), 34);
+        assert_eq!(showable_end("Wow! Really"), 11);
+    }
+
+    #[test]
+    fn a_models_slips_are_put_right_and_the_rest_sent_back() {
+        let fixed = markup(
+            "<svg viewBox=\"0 0 10 10\"><text class=\"a b\" x=-45 y=185 fill='#fff'>Models & Tools &amp; a=b &#38; <br/>x</text></svg>",
+        )
+        .unwrap();
+        assert!(fixed.contains(r##"<text class="a b" x="-45" y="185" fill='#fff'>Models &amp; Tools &amp; a=b &#38; <br/>x</text>"##), "{fixed}");
+        assert!(well_formed(&fixed).is_ok());
+
+        for broken in [
+            "<svg viewBox=\"0 0 10 10\"><g><rect/></svg>",
+            "<svg viewBox=\"0 0 10 10\"><text>a < b</text></svg>",
+            "<svg viewBox=\"0 0 10 10\"><rect x=\"1\" x=\"2\"/></svg>",
+        ] {
+            let why = markup(broken).unwrap_err();
+            assert!(why.starts_with("Error: the SVG isn't well-formed XML"), "{broken}: {why}");
+        }
     }
 
     #[test]

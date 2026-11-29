@@ -21,6 +21,7 @@ use std::sync::Arc;
 
 use serde_json::{json, Value};
 
+use crate::agents::connection_tools;
 use crate::agents::document_tools;
 use crate::agents::fetch_agent::FetchAgent;
 use crate::agents::image_tools;
@@ -142,6 +143,13 @@ pub fn guidance(ours: &[String]) -> Option<String> {
     }
     if let Some(images) = image_tools::guidance(ours) {
         lines.push(images);
+    }
+    // Whatever else the framework runs is a connection's (see
+    // `connection_tools`).
+    let connections =
+        ours.iter().filter(|n| !is_builtin(n) && !document_tools::is_document_tool(n) && !image_tools::is_image_tool(n));
+    if let Some(connections) = connection_tools::guidance(connections.count()) {
+        lines.push(connections);
     }
     if lines.is_empty() { None } else { Some(lines.join(" ")) }
 }

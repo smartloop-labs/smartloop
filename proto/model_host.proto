@@ -39,6 +39,9 @@ service ModelHost {
   rpc SupportsNativeTools(SupportsThinkingRequest) returns (BoolReply);
   rpc ModelName(ProjectRequest) returns (StringReply);
   rpc ModelLabel(ModelLabelRequest) returns (StringReply);
+  // Why the one model the user selected can't run on this device; empty when
+  // it can (or when more than one is selected).
+  rpc UnavailableModel(ModelLabelRequest) returns (StringReply);
   rpc CountTokens(CountTokensRequest) returns (IntReply);
   rpc MaxContextTokens(ProjectRequest) returns (IntReply);
   rpc ResponseMaxContextTokens(ResponseMaxContextRequest) returns (IntReply);

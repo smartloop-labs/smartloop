@@ -655,7 +655,7 @@ fn test_orchestration_binds_a_handle_rather_than_bypassing() {
     // not what this asserts.
     tracing::subscriber::with_default(subscriber, || {
         let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            svc.orchestrate("a question", None, None, None, false, None, None, None, None, None)
+            svc.orchestrate("a question", None, None, None, false, None, None, None, None, None, false)
         }));
     });
     Workspace::set_config_file(None);

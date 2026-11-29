@@ -347,3 +347,54 @@ fn test_a_text_selection_still_serves_every_capability() {
     assert_eq!(pin.svc.pinned_model(Some("reasoning")).map(|m| m.model_name).as_deref(), Some("chat-model"));
     assert_eq!(pin.svc.pinned_model(None).map(|m| m.model_name).as_deref(), Some("chat-model"));
 }
+
+// ── a selected model that can't run ───────────────────────────────────────
+
+/// One selected model, whose weights are on disk but don't fit in memory.
+fn service_whose_model_does_not_fit() -> Pin {
+    let pin = service(vec![model(BIG_DOC_MODEL, true, true)]);
+    let seen = pin.loads.clone();
+    let mut hooks = ModelServiceHooks::default();
+    hooks.find_model_ggufs = Some(Arc::new(|model_dir: &str| (Some(format!("{model_dir}/model.gguf")), None)));
+    hooks.large_model_fits = Some(Arc::new(|_gguf: &str, _cap: i64, _label: &str, _reserve: Option<f64>| false));
+    hooks.load_llama_instance = Some(Arc::new(move |a: &str, b: &str, _cap: i64, _thinking: Option<bool>| {
+        seen.lock().push(model_name_of(a, b));
+        let llm: Arc<dyn BaseLLM> = FakeLLM::new("never");
+        Ok(llm)
+    }));
+    pin.svc.set_hooks(hooks);
+    pin
+}
+
+/// The user is told the model they chose doesn't fit, and it is never loaded.
+#[test]
+fn test_a_selected_model_that_does_not_fit_is_said_so() {
+    let pin = service_whose_model_does_not_fit();
+    let _local = smartloop::llms::cloud_llm::local_only_scope(true);
+    *pin.svc.last_fit_shortfall.lock() = Some((18.2, 9.1));
+    let why = pin.svc.selected_model_unavailable().expect("a model that doesn't fit is reported");
+    assert!(why.contains(BIG_DOC_MODEL) && why.contains("doesn't fit"), "{why}");
+    assert!(why.contains("needs ~18.2GB, 9.1GB free"), "{why}");
+    assert!(pin.loads.lock().is_empty(), "nothing is loaded to find out");
+}
+
+#[test]
+fn test_a_selected_model_that_fits_is_not_reported() {
+    let pin = service(vec![model(BIG_DOC_MODEL, true, true)]);
+    assert_eq!(pin.svc.selected_model_unavailable(), None);
+}
+
+/// With several selected the next one answers, as before.
+#[test]
+fn test_several_selected_models_are_not_reported() {
+    let pin = service(vec![model(BIG_DOC_MODEL, true, true), model("qwen3.5-4b", true, true)]);
+    assert_eq!(pin.svc.selected_model_unavailable(), None);
+}
+
+/// A model still downloading is covered by the default one meanwhile.
+#[test]
+fn test_a_selected_model_not_downloaded_yet_is_not_reported() {
+    let pin = service_with(vec![model(BIG_DOC_MODEL, true, true)], false);
+    let _local = smartloop::llms::cloud_llm::local_only_scope(true);
+    assert_eq!(pin.svc.selected_model_unavailable(), None);
+}

@@ -2856,6 +2856,63 @@ impl ModelService {
         caller
     }
 
+    /// The current project's connections a model could call: enabled, with
+    /// tools.
+    fn connection_servers(&self) -> Vec<MCPServer> {
+        let Some(workspace) = self.workspace_handle() else { return Vec::new() };
+        let ws = workspace.read();
+        let Some(project) = ws.current_project() else { return Vec::new() };
+        project.mcp_servers.iter().filter(|s| s.enabled && !s.tools.is_empty()).cloned().collect()
+    }
+
+    /// The connections' tools as the answering model is offered them (see
+    /// [`connection_tools`](crate::agents::connection_tools)), or `None` when
+    /// there are none or they don't fit its window.  `reserved` are the names
+    /// the framework's own tools go by.
+    pub fn offered_connection_tools(&self, reserved: &[String]) -> Option<(connection_tools::Offered, Vec<MCPServer>)> {
+        let servers = self.connection_servers();
+        if servers.is_empty() {
+            return None;
+        }
+        let agent = crate::agents::mcp::mcp_agent::MCPAgent::new(Arc::new(TransportOnlyLLM::new()));
+        let budget = connection_tools::budget(self.get_max_context_tokens());
+        Some((connection_tools::offered(&agent, &servers, reserved, budget)?, servers))
+    }
+
+    /// Run the connection tool the model called as `name` with its
+    /// `arguments` (a JSON object, as text): what goes back to the model, or
+    /// `None` when no connection has such a tool.  Never fails: why the call
+    /// couldn't be made, or what the tool said went wrong, is the result.
+    /// Blocking (a round trip to the server).  `said` hears what is called.
+    pub fn run_connection_tool(
+        &self,
+        name: &str,
+        arguments: &str,
+        reserved: &[String],
+        said: &dyn Fn(&str),
+    ) -> Option<String> {
+        let (offered, servers) = self.offered_connection_tools(reserved)?;
+        let (server_id, server_name, tool_name) = offered.target(name)?;
+        let arguments = match connection_tools::arguments(arguments) {
+            Ok(arguments) => arguments,
+            Err(e) => return Some(e),
+        };
+        let mut server = servers.iter().find(|s| s.id == server_id)?.clone();
+        said(&connection_tools::describe(server_name, tool_name, &arguments));
+        tracing::info!(target: LOG, "[connections] calling {server_name}.{tool_name}");
+        let cwd = self.workspace_handle().and_then(|w| w.read().current_project().map(|p| p.project_dir.clone()));
+        let (result, _refreshed) =
+            self.transport_tool_caller().call_with_refresh(&mut server, tool_name, Some(&arguments), cwd.as_deref());
+        let text = connection_tools::result_text(&result);
+        tracing::info!(
+            target: LOG,
+            "[connections] {server_name}.{tool_name} {} ({} chars)",
+            if result.success && !result.is_error { "returned" } else { "failed" },
+            text.chars().count()
+        );
+        Some(text)
+    }
+
     /// Record which account `server` is linked as, when it can say.
     ///
     /// One read-only call on the provisioning pass; best-effort.  It is also
@@ -3460,6 +3517,7 @@ impl ModelService {
         cancelled: Option<CancelEvent>,
         requested_skill: Option<&str>,
         current_date: Option<&str>,
+        connections_as_tools: bool,
     ) -> OrchestrateOutcome {
         let none: OrchestrateOutcome = (None, false, None, None, None, false, None, false);
         tracing::info!(target: LOG, "[orchestrator] entered orchestrate: {:?}", prefix_chars(user_message, 120));
@@ -3604,9 +3662,15 @@ impl ModelService {
         drop(sweep);
         let current_project = model.workspace.read().project(&current_project.id).cloned().unwrap_or(current_project);
 
-        // Enabled servers that have tools (both local and remote).
-        let eligible_servers: Vec<MCPServer> =
-            current_project.mcp_servers.iter().filter(|s| s.enabled && !s.tools.is_empty()).cloned().collect();
+        // Enabled servers that have tools (both local and remote).  None when
+        // the answering model is offered their tools itself (see
+        // `agents::connection_tools`): nothing is planned over them, or
+        // called, ahead of it.
+        let eligible_servers: Vec<MCPServer> = if connections_as_tools {
+            Vec::new()
+        } else {
+            current_project.mcp_servers.iter().filter(|s| s.enabled && !s.tools.is_empty()).cloned().collect()
+        };
 
         // Always read skills from disk — the single source of truth.  The
         // `skills` parameter is a fallback for backward compatibility.

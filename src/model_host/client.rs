@@ -224,6 +224,13 @@ pub trait ModelClient: Send + Sync {
     /// server would have.
     fn model_label(&self, capability: Option<&str>) -> anyhow::Result<String>;
 
+    /// What to tell the user when the one model they selected can't run on
+    /// this device (it needs more memory than is free, or failed to load), or
+    /// `None` when the turn can go ahead.
+    fn unavailable_model(&self) -> anyhow::Result<Option<String>> {
+        Ok(None)
+    }
+
     /// Token count under the resident model's tokenizer.
     fn count_tokens(&self, text: &str) -> anyhow::Result<usize>;
 
@@ -333,6 +340,11 @@ pub trait LocalModelService: Send + Sync {
             .collect()
     }
 
+    /// `ModelService.selected_model_unavailable`.
+    fn unavailable_model(&self) -> Option<String> {
+        None
+    }
+
     /// `ModelService.is_loaded`.
     fn is_loaded(&self) -> bool;
 
@@ -417,6 +429,10 @@ impl LocalModelService for ModelService {
         thinking: Option<bool>,
     ) -> anyhow::Result<Box<dyn Iterator<Item = anyhow::Result<GenerationChunk>> + 'a>> {
         ModelService::stream_completion(self, prompt, model_name, cancelled, capability, thinking)
+    }
+
+    fn unavailable_model(&self) -> Option<String> {
+        ModelService::selected_model_unavailable(self)
     }
 
     fn is_loaded(&self) -> bool {
@@ -577,6 +593,10 @@ impl ModelClient for InProcessModelClient {
 
     fn model_label(&self, capability: Option<&str>) -> anyhow::Result<String> {
         Ok(self.service.response_model_label(capability))
+    }
+
+    fn unavailable_model(&self) -> anyhow::Result<Option<String>> {
+        Ok(self.service.unavailable_model())
     }
 
     fn count_tokens(&self, text: &str) -> anyhow::Result<usize> {
@@ -1177,6 +1197,18 @@ impl ModelClient for RemoteModelClient {
             stub.model_label(request).await
         })?;
         Ok(reply.value)
+    }
+
+    fn unavailable_model(&self) -> anyhow::Result<Option<String>> {
+        let request = pb::ModelLabelRequest {
+            capability: String::new(),
+            project_id: pinned_project_id().unwrap_or_default(),
+            local_only: crate::llms::cloud_llm::local_only(),
+        };
+        let reply = self.unary(request, None, |mut stub, request| async move {
+            stub.unavailable_model(request).await
+        })?;
+        Ok(Some(reply.value).filter(|why| !why.is_empty()))
     }
 
     fn count_tokens(&self, text: &str) -> anyhow::Result<usize> {
