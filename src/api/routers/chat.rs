@@ -842,6 +842,14 @@ pub fn response_tier(context: &Option<String>, coding: bool) -> Option<&'static 
     (coding || truthy(context)).then_some(ANSWER_TIER)
 }
 
+/// [`response_tier`], for a turn the planner routed to `routed`: one it sent
+/// to the answer tier is answered there whether or not anything was gathered
+/// for it.  A selected model answers a plain question too, and it is the model
+/// the tools were checked against.
+pub fn routed_response_tier(context: &Option<String>, coding: bool, routed: Option<&str>) -> Option<&'static str> {
+    if routed == Some(ANSWER_TIER) { Some(ANSWER_TIER) } else { response_tier(context, coding) }
+}
+
 /// Python truthiness of an optional list of asset ids.
 fn has_items(list: &Option<Vec<String>>) -> bool {
     list.as_ref().is_some_and(|l| !l.is_empty())
@@ -3250,6 +3258,7 @@ fn stream_chunks_inner(
         let mut orchestrator_context: Option<String> = None;
         // Only a coding client sends tool rounds.
         let mut classified_coding = continuing;
+        let mut routed_capability: Option<String> = None;
         let mut citations: Option<Vec<CitationDict>> = None;
         let mut is_mutation = false;
         // A tool round continues the turn without re-orchestrating, but the
@@ -3392,6 +3401,7 @@ fn stream_chunks_inner(
                 }
             };
             drop(orchestrate_timer);
+            routed_capability = outcome.capability.clone();
             orchestrator_context = outcome.context;
             classified_coding = outcome.coding;
             citations = outcome.citations;
@@ -3482,7 +3492,7 @@ fn stream_chunks_inner(
             if documents_as_tool || connections_as_tools {
                 Some(ANSWER_TIER)
             } else {
-                response_tier(&orchestrator_context, classified_coding)
+                routed_response_tier(&orchestrator_context, classified_coding, routed_capability.as_deref())
             };
         tracing::info!(
             target: LOG_TARGET,
@@ -4531,6 +4541,7 @@ async fn complete_body(
     // Orchestrator handles vector search, MCP tools, and explore in one step
     let mut orchestrator_context: Option<String> = None;
     let mut classified_coding = false;
+    let mut routed_capability: Option<String> = None;
     let mut tool_error: Option<String> = None;
     let mut citations: Option<Vec<CitationDict>> = None;
     let mut is_mutation = false;
@@ -4548,6 +4559,7 @@ async fn complete_body(
         let orchestrate_timer = timing::timer("chat.orchestrate");
         let outcome = run_on_executor(move || orchestrate_svc.orchestrate(args)).await??;
         drop(orchestrate_timer);
+        routed_capability = outcome.capability.clone();
         orchestrator_context = outcome.context;
         classified_coding = outcome.coding;
         tool_error = outcome.error;
@@ -4628,7 +4640,8 @@ async fn complete_body(
     // A stream has chunks to reset the budget, so it only ever measures
     // silence; a non-streaming call has no progress signal at all, so the same
     // number necessarily bounds the whole generation.
-    let response_capability = response_tier(&orchestrator_context, classified_coding);
+    let response_capability =
+        routed_response_tier(&orchestrator_context, classified_coding, routed_capability.as_deref());
     tracing::info!(
         target: LOG_TARGET,
         "[response] coding={} context={} → {}",

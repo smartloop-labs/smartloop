@@ -698,3 +698,17 @@ async fn test_a_selected_model_that_cannot_run_ends_the_turn_with_why() {
     assert_eq!(finish(&events).as_deref(), Some("stop"));
     assert!(prompts.lock().is_empty(), "no model is asked anything");
 }
+
+// ------------------------------------------------------------------ the tier
+
+/// A turn the planner sent to the answer tier is answered there with nothing
+/// gathered for it: a selected model answers "draw a cat" itself, and is the
+/// one the tools were checked against.
+#[test]
+fn test_a_turn_routed_to_the_answer_tier_is_answered_there_without_context() {
+    use smartloop::api::routers::chat::routed_response_tier;
+    use smartloop::types::ANSWER_TIER;
+    assert_eq!(routed_response_tier(&None, false, Some(ANSWER_TIER)), Some(ANSWER_TIER));
+    assert_eq!(routed_response_tier(&None, false, None), None);
+    assert_eq!(routed_response_tier(&Some("found".to_string()), false, None), Some(ANSWER_TIER));
+}
