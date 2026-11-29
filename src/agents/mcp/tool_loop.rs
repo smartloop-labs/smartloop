@@ -18,13 +18,11 @@
 //! the catalog does not fit, or the first turn failed — and the caller falls
 //! back to the single resolve-and-call step.
 
-use once_cell::sync::Lazy;
-use regex::Regex;
 use serde_json::{json, Map, Value};
 
 use crate::agents::mcp::mcp_agent::{format_call, MCPAgent};
 use crate::llms::tool_calls::{
-    assistant_tool_turn, parse_tool_calls, tool_result_turn, with_tools_and_messages, NativeToolCall,
+    assistant_tool_turn, parse_tool_calls, strip_tool_calls, tool_result_turn, with_tools_and_messages, NativeToolCall,
 };
 use crate::llms::BaseLLM;
 use crate::workspace::workspace::MCPServer;
@@ -165,7 +163,7 @@ pub fn run_tool_loop(
         }
 
         let mut calls = parse_tool_calls(&text);
-        let visible = strip_calls(&text);
+        let visible = strip_tool_calls(&text);
         if calls.is_empty() {
             tracing::info!(target: LOGGER, "[tool-loop] done after {} turn(s), {} call(s)", turn + 1, outcome.calls.len());
             outcome.final_text = visible;
@@ -262,12 +260,6 @@ fn make_call(
     made
 }
 
-/// The model's prose, without its tool-call blocks or reasoning.
-fn strip_calls(text: &str) -> String {
-    static CALLS: Lazy<Regex> =
-        Lazy::new(|| Regex::new(r"(?s)<tool_call>.*?(?:</tool_call>|$)").expect("valid regex"));
-    CALLS.replace_all(text, "").trim().to_string()
-}
 
 fn take_chars(s: &str, n: usize) -> String {
     if s.chars().count() <= n {

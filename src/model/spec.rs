@@ -292,12 +292,15 @@ pub fn seed_specs() -> Vec<ModelSpec> {
         // Gemma 4's chat template reads enable_thinking (defaulting it to false)
         // and emits reasoning on a <|channel>thought…<channel|> channel; THINKING
         // is declared so the picker offers the toggle, left off by default.
+        // The template takes a `tools` list at every size and the model
+        // answers with `<|tool_call>call:name{…}<tool_call|>` (see
+        // `tool_calls::GemmaParser`), so the small ones call tools natively too.
         spec(
             "gemma4-e2b",
             "google/gemma-4-e2b-it",
             4,
             2.0,
-            vec![Text, Vision, Thinking],
+            vec![Text, Vision, Thinking, Tools],
             Some("Gemma4ChatHandler"),
         ),
         spec(
@@ -305,7 +308,7 @@ pub fn seed_specs() -> Vec<ModelSpec> {
             "google/gemma-4-e4b-it",
             4,
             4.0,
-            vec![Text, Vision, Thinking],
+            vec![Text, Vision, Thinking, Tools],
             Some("Gemma4ChatHandler"),
         ),
         // Smaller than Qwen2.5-VL-3B so it fits on GPU alongside the
@@ -315,12 +318,15 @@ pub fn seed_specs() -> Vec<ModelSpec> {
         spec("qwen2-vl-2b", "Qwen/Qwen2-VL-2B-Instruct", 2, 2.0, vec![Vision], Some("Qwen25VLChatHandler")),
         // No Pixtral/mistral3-specific handler: vision (arch 'mistral3') decodes
         // through llama.cpp's generic mtmd path, so declare MTMDChatHandler.
+        // That handler renders the model's own template, which takes a `tools`
+        // list; it answers with `[TOOL_CALLS]name[ARGS]{…}` (see
+        // `tool_calls::MistralParser`), so it calls tools natively.
         spec(
             "ministral3-3b",
             "mistralai/Ministral-3-3B-Instruct-2512",
             3,
             3.0,
-            vec![Text, Vision],
+            vec![Text, Vision, Tools],
             Some("MTMDChatHandler"),
         ),
         // A hybrid-reasoning model that can think in a `<think>` block. Its

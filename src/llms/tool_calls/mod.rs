@@ -19,9 +19,10 @@
 //! Qwen/Hermes family emits on its own and what `CloudLLM` renders a
 //! structured `tool_calls` reply into.  [`parse_tool_calls`] also reads the
 //! XML-style `<function=…><parameter=…>` calls Qwen3.5 and Qwen3-Coder emit,
-//! and Gemma 4's `<|tool_call>call:name{key:<|"|>value<|"|>}<tool_call|>`.
+//! Gemma 4's `<|tool_call>call:name{key:<|"|>value<|"|>}<tool_call|>` and
+//! Mistral's `[TOOL_CALLS]name[ARGS]{json}`.
 //! Each model family's markup has its own [`ToolCallParser`]:
-//! [`QwenParser`], [`GemmaParser`] and [`MiniMaxParser`].  Whichever wrote
+//! [`QwenParser`], [`GemmaParser`], [`MiniMaxParser`] and [`MistralParser`].  Whichever wrote
 //! it, a reply's calls leave the server in one shape (OpenAI `tool_calls`),
 //! so a client reads one format.
 
@@ -36,10 +37,12 @@ const MESSAGES_CLOSE: &str = "</slp_messages>";
 
 mod gemma;
 mod minimax;
+mod mistral;
 mod qwen;
 
 pub use gemma::GemmaParser;
 pub use minimax::MiniMaxParser;
+pub use mistral::MistralParser;
 pub use qwen::QwenParser;
 
 /// One model family's way of writing the calls it makes into its reply.
@@ -50,12 +53,19 @@ pub trait ToolCallParser: Sync {
     fn strip(&self, text: &str) -> String;
     /// What opens a call written this way: held back while a reply streams.
     fn markers(&self) -> &'static [&'static str];
+    /// The markers that are control tokens in the model's vocabulary.  A
+    /// generator leaves control tokens out of its text, so it has to be told
+    /// to keep these or the calls can't be told from prose.
+    fn control_tokens(&self) -> &'static [&'static str] {
+        &[]
+    }
 }
 
 /// The parsers, in the order tried.  Gemma's goes before Qwen's, whose bare
 /// JSON reading would take a Gemma call's braces for an object; MiniMax's
-/// before Qwen's for the same reason.
-pub static PARSERS: [&dyn ToolCallParser; 3] = [&GemmaParser, &MiniMaxParser, &QwenParser];
+/// before Qwen's for the same reason, and Mistral's too: its arguments are a
+/// bare object, which Qwen's would read as a call when it has a `name` key.
+pub static PARSERS: [&dyn ToolCallParser; 4] = [&GemmaParser, &MiniMaxParser, &MistralParser, &QwenParser];
 
 /// One call a model asked for.
 #[derive(Debug, Clone, PartialEq, Default)]
@@ -206,9 +216,65 @@ pub fn call_markers() -> impl Iterator<Item = &'static str> {
     PARSERS.iter().flat_map(|parser| parser.markers().iter().copied())
 }
 
+/// The call markers a generator must keep in its text although they are
+/// control tokens (see [`ToolCallParser::control_tokens`]).
+pub fn control_tokens() -> impl Iterator<Item = &'static str> {
+    PARSERS.iter().flat_map(|parser| parser.control_tokens().iter().copied())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mistral_calls_parse() {
+        let reply = "Let me check.[TOOL_CALLS]search_documents[ARGS]{\"query\": \"refund policy\", \"limit\": 3}";
+        let calls = parse_tool_calls(reply);
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].name, "search_documents");
+        assert_eq!(Value::Object(calls[0].arguments.clone()), json!({"query": "refund policy", "limit": 3}));
+        assert_eq!(strip_tool_calls(reply), "Let me check.");
+    }
+
+    #[test]
+    fn mistral_calls_in_a_row_with_ids_and_markers_in_strings() {
+        let reply = "[TOOL_CALLS]create_issue[CALL_ID]a1b2c3d4e[ARGS]{\"name\": \"Bug\", \"body\": \"saw [TOOL_CALLS] and } in the log\"}\
+                     [TOOL_CALLS]web_search[ARGS]{}";
+        let calls = parse_tool_calls(reply);
+        assert_eq!(calls.len(), 2);
+        assert_eq!(calls[0].name, "create_issue");
+        assert_eq!(calls[0].id.as_deref(), Some("a1b2c3d4e"));
+        assert_eq!(
+            Value::Object(calls[0].arguments.clone()),
+            json!({"name": "Bug", "body": "saw [TOOL_CALLS] and } in the log"})
+        );
+        assert_eq!(calls[1].name, "web_search");
+        assert!(calls[1].arguments.is_empty());
+        assert_eq!(strip_tool_calls(reply), "");
+    }
+
+    #[test]
+    fn mistral_array_calls_parse() {
+        let reply = "[TOOL_CALLS] [{\"name\": \"get_weather\", \"arguments\": {\"city\": \"Paris\"}, \"id\": \"x9\"}, {\"name\": \"now\", \"arguments\": \"{}\"}]";
+        let calls = parse_tool_calls(reply);
+        assert_eq!(calls.len(), 2);
+        assert_eq!(calls[0].name, "get_weather");
+        assert_eq!(calls[0].id.as_deref(), Some("x9"));
+        assert_eq!(calls[0].arguments["city"], json!("Paris"));
+        assert_eq!(calls[1].name, "now");
+    }
+
+    #[test]
+    fn a_mistral_call_cut_short_is_no_call() {
+        assert!(parse_tool_calls("[TOOL_CALLS]web_search[ARGS]{\"query\": \"rust").is_empty());
+        assert!(parse_tool_calls("[TOOL_CALLS]web_search").is_empty());
+        assert_eq!(strip_tool_calls("Sure.[TOOL_CALLS]web_search"), "Sure.");
+    }
+
+    #[test]
+    fn only_mistral_markers_are_control_tokens_to_keep() {
+        assert_eq!(control_tokens().collect::<Vec<_>>(), ["[TOOL_CALLS]", "[ARGS]", "[CALL_ID]"]);
+    }
 
     #[test]
     fn minimax_calls_parse_and_control_tokens_go() {
