@@ -359,10 +359,7 @@ impl PipelineBuilder {
             .filter(|m| !m.is_empty())
             .map(explorer_skills);
         let c = ctx.read().clone();
-        let model_service: Option<Arc<dyn ExplorerSearchService>> = c
-            .model_service
-            .clone()
-            .map(|m| m as Arc<dyn ExplorerSearchService>);
+        let model_service: Option<Arc<dyn ExplorerSearchService>> = c.search_service();
         let search_ctx = self.explorer.collect_parallel(
             &c.user_message,
             model_service,

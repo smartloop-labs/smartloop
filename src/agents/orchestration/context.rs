@@ -14,7 +14,7 @@ use parking_lot::RwLock;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::agents::mcp::explorer::EnrichedContext;
+use crate::agents::mcp::explorer::{EnrichedContext, ExplorerSearchService, WithoutDocuments};
 use crate::agents::planner::MCPToolContext;
 use crate::api::services::model_service::ModelService;
 use crate::llms::base_llm::CancelEvent;
@@ -83,6 +83,15 @@ pub struct OrchestratorContext {
 }
 
 impl OrchestratorContext {
+    /// The searches collect and explore fan out over: the model service's,
+    /// without the project's documents.  Those are the answering model's to
+    /// search, with the document tools (see `agents::document_tools`): they
+    /// are not gathered, or read through, ahead of it.
+    pub fn search_service(&self) -> Option<Arc<dyn ExplorerSearchService>> {
+        let service = self.model_service.clone()? as Arc<dyn ExplorerSearchService>;
+        Some(Arc::new(WithoutDocuments(service)))
+    }
+
     /// True once the client has gone away.
     pub fn is_cancelled(&self) -> bool {
         self.cancelled.as_ref().is_some_and(|c| c.load(std::sync::atomic::Ordering::SeqCst))

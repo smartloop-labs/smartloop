@@ -319,7 +319,6 @@ impl StepExecutor {
             available_servers,
             cwd,
             project_dir,
-            model_service,
         ) = {
             let c = ctx.read();
             (
@@ -328,7 +327,6 @@ impl StepExecutor {
                 c.available_servers.clone(),
                 c.effective_cwd.clone(),
                 c.project_dir.clone(),
-                c.model_service.clone(),
             )
         };
 
@@ -405,8 +403,9 @@ impl StepExecutor {
                 let content = self.explorer.read_file(&path)?;
                 return Some((content.clone(), content));
             }
-            let search_service: Option<Arc<dyn ExplorerSearchService>> =
-                model_service.map(|m| m as Arc<dyn ExplorerSearchService>);
+            // Without the project's documents when the model is to search
+            // those itself (see `OrchestratorContext::search_service`).
+            let search_service: Option<Arc<dyn ExplorerSearchService>> = ctx.read().search_service();
             let (content, explore_citations) = self.explorer.explore(
                 &user_message,
                 &work_dir,
