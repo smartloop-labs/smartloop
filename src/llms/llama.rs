@@ -522,6 +522,9 @@ pub struct Llama {
     batch_knee: Mutex<Option<usize>>,
     n_ctx: usize,
     n_batch: usize,
+    /// Control tokens that are written into generated text all the same: the
+    /// markers this model writes its tool calls in.
+    kept_control: Vec<LlamaToken>,
     model: Box<NativeModel>,
 }
 
@@ -595,8 +598,10 @@ impl Llama {
             batch_knee: Mutex::new(None),
             n_ctx,
             n_batch,
+            kept_control: Vec::new(),
             model,
         };
+        llama.kept_control = llama.tool_call_control_tokens();
         llama.register_chat_formats();
         Ok(llama)
     }
@@ -708,12 +713,28 @@ impl Llama {
         self.model.vocab().tokenize(text, add_bos, special).into_iter().map(|t| t.0).collect()
     }
 
+    /// The tool-call markers that are single tokens of this vocabulary.  A
+    /// model that writes its calls between control tokens (Mistral's
+    /// `[TOOL_CALLS]name[ARGS]{…}`) needs them left in its text, or the call
+    /// reads as prose; for any other model the markers are several ordinary
+    /// tokens and nothing is kept.
+    fn tool_call_control_tokens(&self) -> Vec<LlamaToken> {
+        crate::llms::tool_calls::control_tokens()
+            .filter_map(|marker| match self.tokenize_ext(marker.as_bytes(), false, true)[..] {
+                [token] if self.token_get_text(token) == marker => Some(token),
+                _ => None,
+            })
+            .collect()
+    }
+
     /// `Llama.detokenize(tokens, special=special)`: pieces concatenated, with
-    /// the leading space after a BOS token removed.
+    /// the leading space after a BOS token removed.  A kept control token
+    /// (see [`Self::tool_call_control_tokens`]) is written either way.
     pub fn detokenize_ext(&self, tokens: &[LlamaToken], special: bool) -> Vec<u8> {
         let vocab = self.model.vocab();
         let mut output = Vec::new();
         for &token in tokens {
+            let special = special || self.kept_control.contains(&token);
             output.extend(vocab.token_to_piece(NativeToken(token), special, None));
         }
         if !tokens.is_empty() && tokens[0] == self.token_bos() && output.first() == Some(&b' ') {

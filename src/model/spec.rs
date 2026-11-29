@@ -315,12 +315,15 @@ pub fn seed_specs() -> Vec<ModelSpec> {
         spec("qwen2-vl-2b", "Qwen/Qwen2-VL-2B-Instruct", 2, 2.0, vec![Vision], Some("Qwen25VLChatHandler")),
         // No Pixtral/mistral3-specific handler: vision (arch 'mistral3') decodes
         // through llama.cpp's generic mtmd path, so declare MTMDChatHandler.
+        // That handler renders the model's own template, which takes a `tools`
+        // list; it answers with `[TOOL_CALLS]name[ARGS]{…}` (see
+        // `tool_calls::MistralParser`), so it calls tools natively.
         spec(
             "ministral3-3b",
             "mistralai/Ministral-3-3B-Instruct-2512",
             3,
             3.0,
-            vec![Text, Vision],
+            vec![Text, Vision, Tools],
             Some("MTMDChatHandler"),
         ),
         // A hybrid-reasoning model that can think in a `<think>` block. Its
