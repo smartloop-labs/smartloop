@@ -11,9 +11,10 @@ use serial_test::serial;
 
 use smartloop::api::model::chat::{ChatCompletionRequest, ChatMessage, Role};
 use parking_lot::Mutex;
-use smartloop::agents::web_tools;
+use smartloop::agents::{document_tools, image_tools, web_tools};
 use smartloop::api::routers::chat::{
-    reply_tool_calls, split_tool_rounds, stream_chunks, streamable_end, ChatService, MAX_FRAMEWORK_TOOL_ROUNDS,
+    merge_citations, reply_tool_calls, split_tool_rounds, stream_chunks, streamable_end, ChatService, CitationDict,
+    MAX_FRAMEWORK_TOOL_ROUNDS,
 };
 use smartloop::model::spec::MODEL_SPECS;
 
@@ -419,4 +420,121 @@ async fn test_no_framework_tools_leaves_a_plain_turn_as_it_was() {
 
     assert_eq!(text(&events), "plain");
     assert!(prompts.lock().is_empty(), "no tools turn was run");
+}
+
+// ------------------------------------------------- the project's documents
+
+const DOCUMENT_CALL: &str =
+    "<tool_call>{\"name\": \"document_search\", \"arguments\": {\"query\": \"notice period\"}}</tool_call>";
+
+fn document_citation(id: &str, name: &str, pages: Value) -> CitationDict {
+    json!({"document_id": id, "document_name": name, "source": "document", "page_numbers": pages})
+        .as_object()
+        .cloned()
+        .unwrap()
+}
+
+/// [`rounds`], for a project with enough documents that the model searches
+/// them: the document tools are offered beside the web's.
+fn document_rounds(replies: &[&str]) -> (Arc<FakeChatService>, Arc<Mutex<Vec<String>>>) {
+    let (svc, prompts) = rounds(replies);
+    let names = vec!["Lease 2024.pdf".to_string(), "notes.md".to_string()];
+    svc.framework_tools.lock().extend(document_tools::definitions(&names));
+    *svc.framework_tool_citations.lock() = vec![document_citation("d1", "Lease 2024.pdf", json!([2]))];
+    (svc, prompts)
+}
+
+#[tokio::test]
+#[serial]
+async fn test_the_model_searches_the_documents_and_the_answer_cites_them() {
+    let (svc, prompts) = document_rounds(&[DOCUMENT_CALL, "Notice is sixty days (Lease 2024.pdf)."]);
+    let events = run(plain_turn(), &svc).await;
+
+    // The documents were left to the model: nothing retrieved them ahead of it.
+    assert_eq!(svc.orchestrate_documents_as_tool.lock().clone(), vec![true]);
+    assert_eq!(
+        svc.framework_tool_calls.lock().clone(),
+        vec![("document_search".to_string(), "{\"query\":\"notice period\"}".to_string())]
+    );
+    assert_eq!(text(&events), "Notice is sixty days (Lease 2024.pdf).");
+    let said = statuses(&events);
+    assert!(said.iter().any(|m| m == "Searching your documents for \"notice period\""), "{said:?}");
+
+    // The model is offered both tools, told to use them, and shown the names.
+    let prompts = prompts.lock().clone();
+    assert!(prompts[0].contains("document_search") && prompts[0].contains("document_read"), "{}", prompts[0]);
+    assert!(prompts[0].contains("DOCUMENTS: The user's documents are in this project"), "{}", prompts[0]);
+    assert!(prompts[0].contains("The documents are: Lease 2024.pdf, notes.md."), "{}", prompts[0]);
+    assert!(prompts[1].contains("result of document_search"), "{}", prompts[1]);
+
+    // What the search found is sent as the answer's sources.
+    let cited: Vec<&Value> = events.iter().filter(|e| e["object"] == "chat.citations").collect();
+    assert_eq!(cited.len(), 1, "{events:?}");
+    let sources = cited[0]["citations"].as_array().unwrap();
+    assert_eq!(sources.len(), 1);
+    assert_eq!(sources[0]["document_name"], "Lease 2024.pdf");
+    assert_eq!(sources[0]["source"], "document");
+    assert_eq!(sources[0]["page_numbers"], json!([2]));
+}
+
+#[tokio::test]
+#[serial]
+async fn test_an_answer_that_never_searched_cites_nothing() {
+    let (svc, _) = document_rounds(&["Hello! How can I help?"]);
+    let events = run(plain_turn(), &svc).await;
+    assert!(svc.framework_tool_calls.lock().is_empty());
+    assert!(!events.iter().any(|e| e["object"] == "chat.citations"), "{events:?}");
+}
+
+#[tokio::test]
+#[serial]
+async fn test_without_the_document_tools_the_documents_are_retrieved_as_before() {
+    // One document, or none: the web tools alone are on offer.
+    let (svc, _) = rounds(&["It says sixty days."]);
+    run(plain_turn(), &svc).await;
+    assert_eq!(svc.orchestrate_documents_as_tool.lock().clone(), vec![false]);
+
+    // A model that calls no tools can't search: it is handed the documents.
+    let (svc, _) = document_rounds(&["unused"]);
+    *svc.device.native_tools.lock() = false;
+    run(plain_turn(), &svc).await;
+    assert_eq!(svc.orchestrate_documents_as_tool.lock().clone(), vec![false]);
+}
+
+#[test]
+fn test_a_document_found_twice_is_one_source() {
+    let mut cited = vec![document_citation("d1", "Lease 2024.pdf", json!([2]))];
+    cited[0].insert("_chunks".to_string(), json!(["Notice is sixty days."]));
+    cited[0].insert("_vectors".to_string(), json!([[1, 2]]));
+    let mut again = document_citation("d1", "Lease 2024.pdf", json!([2, 7]));
+    again.insert("_chunks".to_string(), json!(["Notice is sixty days.", "Rent is due on the first."]));
+    again.insert("_vectors".to_string(), json!([[1, 2], [3, 4]]));
+    merge_citations(&mut cited, vec![again, document_citation("d2", "notes.md", json!([]))]);
+
+    assert_eq!(cited.len(), 2);
+    assert_eq!(cited[0]["page_numbers"], json!([2, 7]));
+    assert_eq!(cited[0]["_chunks"], json!(["Notice is sixty days.", "Rent is due on the first."]));
+    assert_eq!(cited[0]["_vectors"], json!([[1, 2], [3, 4]]));
+    assert_eq!(cited[1]["document_id"], "d2");
+}
+
+// ------------------------------------------------------------------ images
+
+#[tokio::test]
+#[serial]
+async fn test_a_model_that_calls_tools_is_offered_the_image_tool() {
+    let call = "<tool_call>{\"name\": \"image_create\", \"arguments\": {\"svg\": \"<svg></svg>\", \"title\": \"the login flow\"}}</tool_call>";
+    let (svg, prompts) = rounds(&[call, "Here it is."]);
+    svg.framework_tools.lock().extend(image_tools::definitions());
+    let events = run(plain_turn(), &svg).await;
+
+    assert_eq!(svg.framework_tool_calls.lock().len(), 1);
+    assert_eq!(svg.framework_tool_calls.lock()[0].0, "image_create");
+    assert!(tool_calls(&events).is_empty(), "the framework draws; the call is not the client's");
+    let said = statuses(&events);
+    assert!(said.iter().any(|m| m == "Drawing the login flow"), "{said:?}");
+    let prompts = prompts.lock().clone();
+    assert!(prompts[0].contains("IMAGES: You can make images."), "{}", prompts[0]);
+    assert!(prompts[1].contains("result of image_create"), "{}", prompts[1]);
+    assert_eq!(text(&events), "Here it is.");
 }

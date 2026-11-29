@@ -2901,6 +2901,10 @@ pub mod api_chat {
         pub framework_tools: Mutex<Vec<serde_json::Value>>,
         /// `(name, arguments)` of every `run_framework_tool`.
         pub framework_tool_calls: Mutex<Vec<(String, String)>>,
+        /// The sources a document tool's result comes back with.
+        pub framework_tool_citations: Mutex<Vec<CitationDict>>,
+        /// `documents_as_tool` of every `orchestrate`.
+        pub orchestrate_documents_as_tool: Mutex<Vec<bool>>,
     }
 
     impl Default for FakeChatService {
@@ -2930,6 +2934,8 @@ pub mod api_chat {
                 task_records: Mutex::new(Vec::new()),
                 framework_tools: Mutex::new(Vec::new()),
                 framework_tool_calls: Mutex::new(Vec::new()),
+                framework_tool_citations: Mutex::new(Vec::new()),
+                orchestrate_documents_as_tool: Mutex::new(Vec::new()),
             }
         }
     }
@@ -2982,6 +2988,7 @@ pub mod api_chat {
         }
         fn orchestrate(&self, args: OrchestrateArgs) -> anyhow::Result<OrchestrateOutcome> {
             self.orchestrate_calls.lock().push(args.user_message);
+            self.orchestrate_documents_as_tool.lock().push(args.documents_as_tool);
             Ok(self.orchestrate_outcome.lock().clone())
         }
         fn get_project_id(&self) -> Option<String> {
@@ -3047,6 +3054,19 @@ pub mod api_chat {
             self.framework_tool_calls.lock().push((name.to_string(), arguments.to_string()));
             said("Reading example.com");
             format!("result of {name}")
+        }
+        fn run_framework_tool_cited(
+            &self,
+            name: &str,
+            arguments: &str,
+            said: Box<dyn Fn(&str) + Send + Sync>,
+        ) -> (String, Vec<CitationDict>) {
+            let found = if smartloop::agents::document_tools::is_document_tool(name) {
+                self.framework_tool_citations.lock().clone()
+            } else {
+                Vec::new()
+            };
+            (self.run_framework_tool(name, arguments, said), found)
         }
         fn bind_work_dir(&self, dir: &str) -> bool {
             *self.work_dir.lock() = Some(dir.to_string());

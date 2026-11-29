@@ -2,8 +2,10 @@
 
 pub mod agent;
 pub mod dag_executor;
+pub mod document_tools;
 pub mod fetch_agent;
 pub mod hybrid_executor;
+pub mod image_tools;
 pub mod mcp;
 pub mod nodes;
 pub mod orchestration;

@@ -28,6 +28,8 @@ use tokio::sync::mpsc::{unbounded_channel, UnboundedSender};
 use tokio::task::JoinHandle;
 
 use crate::agents::orchestration::skill_processor::SkillProcessor;
+use crate::agents::document_tools;
+use crate::agents::image_tools;
 use crate::agents::web_tools;
 use crate::api::model::{
     ChatCompletionChunk, ChatCompletionRequest, ChatCompletionResponse, ChatMessage,
@@ -99,6 +101,9 @@ pub struct OrchestrateArgs {
     pub cancelled: Option<CancelEvent>,
     pub requested_skill: Option<String>,
     pub current_date: Option<String>,
+    /// The model answering this turn searches the project's documents itself
+    /// (see [`document_tools`]), so they are not retrieved ahead of it.
+    pub documents_as_tool: bool,
 }
 
 /// Result of [`ChatService::orchestrate`]:
@@ -213,6 +218,18 @@ pub trait ChatService: Send + Sync {
     fn run_framework_tool(&self, name: &str, _arguments: &str, _said: Box<dyn Fn(&str) + Send + Sync>) -> String {
         format!("Error: there is no `{name}` tool.")
     }
+    /// [`Self::run_framework_tool`], with the sources of what it returned:
+    /// a search of the project's documents cites the documents it found.
+    /// They are checked against the finished answer and sent with it, as the
+    /// sources retrieval finds are.
+    fn run_framework_tool_cited(
+        &self,
+        name: &str,
+        arguments: &str,
+        said: Box<dyn Fn(&str) + Send + Sync>,
+    ) -> (String, Vec<CitationDict>) {
+        (self.run_framework_tool(name, arguments, said), Vec::new())
+    }
     /// Bring the index of the current project's folder up to date, blocking
     /// until it is; `false` when there is nothing to index or it failed.
     fn index_work_dir(&self) -> bool {
@@ -321,6 +338,7 @@ impl ChatService for ModelService {
                 args.cancelled,
                 args.requested_skill.as_deref(),
                 args.current_date.as_deref(),
+                args.documents_as_tool,
             );
         let citations = citations.map(|list| {
             list.into_iter()
@@ -407,10 +425,35 @@ impl ChatService for ModelService {
         // model decides when to search, and signed out or over the allowance
         // the tool says so, which tells the user more than a model that
         // never tries.
-        web_tools::definitions()
+        let mut tools = web_tools::definitions();
+        // A model that calls tools can draw: the picture is kept here and
+        // served to whichever client is showing the answer.
+        tools.extend(image_tools::definitions());
+        // The project's documents, once there are too many to put in front
+        // of the model whole: it searches them as it searches the web.
+        let documents = ModelService::searchable_document_names(self);
+        if document_tools::offered_for(documents.len()) {
+            tools.extend(document_tools::definitions(&documents));
+        }
+        tools
     }
     fn run_framework_tool(&self, name: &str, arguments: &str, said: Box<dyn Fn(&str) + Send + Sync>) -> String {
-        web_tools::run(name, arguments, said)
+        self.run_framework_tool_cited(name, arguments, said).0
+    }
+    fn run_framework_tool_cited(
+        &self,
+        name: &str,
+        arguments: &str,
+        said: Box<dyn Fn(&str) + Send + Sync>,
+    ) -> (String, Vec<CitationDict>) {
+        if document_tools::is_document_tool(name) {
+            return ModelService::run_document_tool(self, name, arguments);
+        }
+        if image_tools::is_image_tool(name) {
+            let result = image_tools::run(arguments, &image_tools::images_dir(), image_port());
+            return (result, Vec::new());
+        }
+        (web_tools::run(name, arguments, said), Vec::new())
     }
     fn current_work_dir(&self) -> Option<String> {
         let model = self.model.read().clone()?;
@@ -912,6 +955,67 @@ const ANSWER_NOW: &str =
 /// What a turn says when its lookups ran and the model still wrote no answer.
 const NO_ANSWER_AFTER_LOOKUPS: &str =
     "I looked this up but couldn't put an answer together from what came back. Try asking again, or more specifically.";
+
+/// The port a client on this machine reaches the API through, for the address
+/// of an image: the one the server wrote to its port file when it bound (a
+/// project's own process answers on another, behind it), or failing that the
+/// one the settings give.
+fn image_port() -> u16 {
+    std::fs::read_to_string(&*crate::api::main::PORT_FILE)
+        .ok()
+        .and_then(|port| port.trim().parse().ok())
+        .filter(|port| *port != 0)
+        .unwrap_or_else(|| crate::api::config::api_settings().api_port)
+}
+
+/// Add `found` to `citations`, a source once: a document a second search
+/// (or a read) turns up again keeps its first entry, with the new pages and
+/// matched passages added to it.
+pub fn merge_citations(citations: &mut Vec<CitationDict>, found: Vec<CitationDict>) {
+    for new in found {
+        let id = new.get("document_id").and_then(Value::as_str).unwrap_or_default().to_string();
+        let Some(existing) =
+            citations.iter_mut().find(|c| !id.is_empty() && c.get("document_id").and_then(Value::as_str) == Some(&id))
+        else {
+            citations.push(new);
+            continue;
+        };
+        if let Some(pages) = new.get("page_numbers").and_then(Value::as_array) {
+            let mut all = existing.get("page_numbers").and_then(Value::as_array).cloned().unwrap_or_default();
+            for page in pages {
+                if !all.contains(page) {
+                    all.push(page.clone());
+                }
+            }
+            existing.insert("page_numbers".to_string(), Value::Array(all));
+        }
+        // The passages and their vectors travel in step: one is checked
+        // against the answer by the other.
+        let passages = new.get("_chunks").and_then(Value::as_array).cloned().unwrap_or_default();
+        let vectors = new.get("_vectors").and_then(Value::as_array).cloned().unwrap_or_default();
+        if passages.is_empty() {
+            continue;
+        }
+        let mut kept = existing.get("_chunks").and_then(Value::as_array).cloned().unwrap_or_default();
+        let mut kept_vectors = existing.get("_vectors").and_then(Value::as_array).cloned().unwrap_or_default();
+        let paired = kept_vectors.len() == kept.len() && vectors.len() == passages.len();
+        for (i, passage) in passages.into_iter().enumerate() {
+            if kept.contains(&passage) {
+                continue;
+            }
+            kept.push(passage);
+            if paired {
+                kept_vectors.push(vectors[i].clone());
+            }
+        }
+        existing.insert("_chunks".to_string(), Value::Array(kept));
+        if paired {
+            existing.insert("_vectors".to_string(), Value::Array(kept_vectors));
+        } else {
+            existing.remove("_vectors");
+        }
+    }
+}
 
 /// Whether the model answering for `capability` gets the client's tools: it
 /// calls functions natively (declares `tools` and its chat template renders
@@ -3082,6 +3186,14 @@ fn stream_chunks_inner(
             orchestrator_context =
                 run_blocking(move || round_svc.image_context_for_round(&round_msg, &round_images)).await;
         }
+        // With the document tools on offer and an answering model that calls
+        // tools, the model searches the project's documents when the question
+        // needs them: they are not retrieved (and read through, a document at
+        // a time) ahead of it.  Any other model still gets them that way.
+        let documents_as_tool = framework_tool_names.iter().any(|n| n == document_tools::DOCUMENT_SEARCH) && {
+            let check = svc.model_client();
+            run_blocking(move || takes_client_tools(&*check, Some(ANSWER_TIER))).await
+        };
         if truthy(&last_user_msg) && !continuing {
             yield status_event("tools", "processing", "Processing...");
 
@@ -3108,6 +3220,7 @@ fn stream_chunks_inner(
                 cancelled: Some(cancelled.clone()),
                 requested_skill: requested_skill.clone(),
                 current_date: Some(request_current_date(&request)),
+                documents_as_tool,
             };
             // `bind` carries this request's project into the worker: a thread
             // hop does not copy the binding, and everything the orchestrator
@@ -3283,7 +3396,11 @@ fn stream_chunks_inner(
         // Size the context against the model that will actually consume it —
         // otherwise web/document context overflows the response model and the
         // search content never reaches the LLM.
-        let response_capability = response_tier(&orchestrator_context, classified_coding);
+        // A turn that searches the documents is answered where one that was
+        // handed them is: on the answer tier, which is the model the tools
+        // were checked against.
+        let response_capability =
+            if documents_as_tool { Some(ANSWER_TIER) } else { response_tier(&orchestrator_context, classified_coding) };
         tracing::info!(
             target: LOG_TARGET,
             "[response] coding={} context={} → {}",
@@ -3448,6 +3565,9 @@ fn stream_chunks_inner(
                 // The text sent so far, to part one round's from the next.
                 let mut sent = String::new();
                 let mut framework_rounds = 0usize;
+                // What the framework's tools found this turn (the documents a
+                // search returned): checked against the answer with the rest.
+                let mut tool_citations: Vec<CitationDict> = Vec::new();
                 // A tool's result is cut to a share of the model's window, and
                 // older ones are stubbed as the rounds go on: three pages a
                 // search would otherwise fill a small window in a few rounds.
@@ -3632,8 +3752,10 @@ fn stream_chunks_inner(
                         // sent.
                         let mut verified: Option<Vec<CitationDict>> = None;
                         if client_tools.is_none() {
+                            let mut found = citations.clone().unwrap_or_default();
+                            merge_citations(&mut found, std::mem::take(&mut tool_citations));
                             let shared: Option<SharedCitations> =
-                                citations.clone().filter(|c| !c.is_empty()).map(|c| Arc::new(Mutex::new(c)));
+                                Some(found).filter(|c| !c.is_empty()).map(|c| Arc::new(Mutex::new(c)));
                             if let Some(shared) = shared
                                 && !said.is_empty()
                             {
@@ -3711,7 +3833,7 @@ fn stream_chunks_inner(
                         let tool_name = name.clone();
                         let tools_timer = timing::timer("chat.framework_tool");
                         let job = tokio::task::spawn_blocking(bind(move || {
-                            tool_svc.run_framework_tool(
+                            tool_svc.run_framework_tool_cited(
                                 &tool_name,
                                 &arguments,
                                 Box::new(move |message: &str| {
@@ -3723,7 +3845,10 @@ fn stream_chunks_inner(
                             yield status_event("tools", "processing", &message);
                         }
                         let result = match job.await {
-                            Ok(result) => web_tools::clip(result, result_chars),
+                            Ok((result, found)) => {
+                                merge_citations(&mut tool_citations, found);
+                                web_tools::clip_for(&name, result, result_chars)
+                            }
                             Err(e) => {
                                 tracing::error!(target: LOG_TARGET, "[tools] {name} failed: {e}");
                                 yield status_event("tools", "error", &format!("{name} failed"));

@@ -26,6 +26,7 @@ use parking_lot::{Condvar, Mutex, RwLock};
 use regex::Regex;
 use serde_json::{Map, Value, json};
 
+use crate::agents::document_tools;
 use crate::agents::hybrid_executor::LLMExecutor;
 use crate::agents::orchestration::model_router::{
     CapabilitySkipReason, ModelRouter, ModelRouterOptions, ProgressCallback,
@@ -268,6 +269,15 @@ fn py_list_repr(items: &[String]) -> String {
 }
 
 /// `chunk.document_name or chunk.document_id`.
+/// A document's name as a user and a model know it: the file name it was
+/// added under, or its path's last part.
+fn document_display_name(document: &crate::workspace::types::Document) -> String {
+    match document.name.as_deref() {
+        Some(name) if !name.is_empty() => name.to_string(),
+        _ => Path::new(&document.path).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default(),
+    }
+}
+
 fn chunk_key(chunk: &ChunkResult) -> String {
     match chunk.document_name.as_deref() {
         Some(name) if !name.is_empty() => name.to_string(),
@@ -4045,6 +4055,132 @@ impl ModelService {
             .map(|(name, content)| json!({"document_name": name, "content": content}))
             .collect();
         Some((documents, citations))
+    }
+
+    /// The names of the current project's indexed documents: what a model can
+    /// search and read with the document tools (see
+    /// [`document_tools`](crate::agents::document_tools)).
+    pub fn searchable_document_names(&self) -> Vec<String> {
+        let Some(workspace) = self.workspace_handle() else { return Vec::new() };
+        let ws = workspace.read();
+        let Some(project) = ws.current_project() else { return Vec::new() };
+        project
+            .documents
+            .iter()
+            .filter(|d| matches!(d.status, DocumentStatus::Indexed))
+            .map(document_display_name)
+            .filter(|name| !name.is_empty())
+            .collect()
+    }
+
+    /// Run the document tool `name` with the model's `arguments` (a JSON
+    /// object, as text): what goes back to the model, and the citations for
+    /// it.  Never fails: why a search or a document couldn't be had is the
+    /// result.  Blocking (an embedding and a store read).
+    ///
+    /// The citations carry the private `_chunks` and `_vectors` the chat
+    /// endpoint checks the finished answer against, as retrieval's do.
+    pub fn run_document_tool(&self, name: &str, arguments: &str) -> (String, Vec<Map<String, Value>>) {
+        match name {
+            document_tools::DOCUMENT_SEARCH => match document_tools::query(arguments) {
+                Ok(query) => self.search_documents_tool(&query),
+                Err(e) => (e, Vec::new()),
+            },
+            document_tools::DOCUMENT_READ => match document_tools::read_args(arguments) {
+                Ok((document, start)) => self.read_document_tool(&document, start),
+                Err(e) => (e, Vec::new()),
+            },
+            other => (format!("Error: there is no `{other}` tool."), Vec::new()),
+        }
+    }
+
+    /// `document_search`: the passages matching `query`, under their
+    /// documents, and those documents as citations.
+    fn search_documents_tool(&self, query: &str) -> (String, Vec<Map<String, Value>>) {
+        // The model wrote the query for this search: no history rewrite.
+        let Some((_, citations)) = self.vector_search_grouped(Some(query), None, None) else {
+            return (document_tools::no_match(query), Vec::new());
+        };
+        let citations: Vec<Map<String, Value>> = citations
+            .into_iter()
+            .filter_map(|c| match c {
+                Value::Object(map) => Some(map),
+                _ => None,
+            })
+            .collect();
+        (document_tools::search_result(query, &citations), citations)
+    }
+
+    /// `document_read`: the text of the document the model calls `asked`,
+    /// from character `start`, and that document as a citation.
+    fn read_document_tool(&self, asked: &str, start: usize) -> (String, Vec<Map<String, Value>>) {
+        let names = self.searchable_document_names();
+        let Some(name) = document_tools::resolve(asked, &names).cloned() else {
+            return (document_tools::unknown_document(asked, &names), Vec::new());
+        };
+        match self.read_document_text(&name) {
+            Ok(Some((text, citation))) => {
+                let shown = document_tools::read_result(&name, start, &text);
+                // Nothing was read past the end of the document: no source.
+                let citations = if start < text.chars().count() { vec![citation] } else { Vec::new() };
+                (shown, citations)
+            }
+            Ok(None) => (document_tools::unknown_document(asked, &names), Vec::new()),
+            Err(e) => {
+                tracing::warn!(target: LOG_TARGET, "[document-read] {name} failed: {e:?}");
+                (format!("Couldn't read {name} ({e}). Go on without it."), Vec::new())
+            }
+        }
+    }
+
+    /// The whole text of the current project's document `name`, as indexed,
+    /// and the citation for it; `None` when the project has no such document.
+    fn read_document_text(&self, name: &str) -> anyhow::Result<Option<(String, Map<String, Value>)>> {
+        let Some(workspace) = self.workspace_handle() else { return Ok(None) };
+        let (project, workspace_dir) = {
+            let ws = workspace.read();
+            (ws.current_project().cloned(), ws.workspace_dir.clone())
+        };
+        let Some(project) = project else { return Ok(None) };
+        let Some(document) = project.documents.iter().find(|d| document_display_name(d) == name) else {
+            return Ok(None);
+        };
+        let cache = self.caches(&project.id);
+        let store = {
+            let mut slot = cache.lock();
+            match &slot.doc_store {
+                Some(store) => store.clone(),
+                None => {
+                    let store =
+                        StoreFactory::create_store(&project.project_dir, "documents", Some(&workspace_dir), None)?;
+                    slot.doc_store = Some(store.clone());
+                    store
+                }
+            }
+        };
+        let chunks = store.get_by_document_ids(std::slice::from_ref(&document.id))?;
+        let mut parts: Vec<String> = Vec::new();
+        for chunk in &chunks {
+            let content = match chunk.source_content.as_deref() {
+                Some(s) if !s.is_empty() => s,
+                _ => chunk.text.as_str(),
+            };
+            if parts.last().map(String::as_str) != Some(content) {
+                parts.push(content.to_string());
+            }
+        }
+        let text = parts.join("\n");
+
+        let mut citation = Map::new();
+        citation.insert("document_id".to_string(), Value::String(document.id.clone()));
+        citation.insert("document_name".to_string(), Value::String(name.to_string()));
+        citation.insert("source".to_string(), Value::String(CitationSource::Document.as_str().into()));
+        if let Some(path) = relative_document_path(Some(&document.path), Some(&project.project_dir))
+            .filter(|p| !p.is_empty())
+        {
+            citation.insert("document_path".to_string(), Value::String(path));
+        }
+        Ok(Some((text, citation)))
     }
 
     /// `generate_completion(prompt)` through the test seam.

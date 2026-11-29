@@ -301,6 +301,36 @@ pub trait ExplorerSearchService: Send + Sync {
     ) -> anyhow::Result<Vec<DocumentChunk>>;
 }
 
+/// A search service whose document search finds nothing: the model answering
+/// the turn has the document tools and looks the documents up itself, so they
+/// are not gathered ahead of it.  Feedback and workspace files are searched as
+/// ever.
+pub struct WithoutDocuments(pub Arc<dyn ExplorerSearchService>);
+
+impl ExplorerSearchService for WithoutDocuments {
+    fn get_document_groups(
+        &self,
+        _query: Option<&str>,
+        _skill_instruction: Option<&str>,
+        _conversation_history: Option<&[ConversationTurn]>,
+    ) -> anyhow::Result<Option<DocumentGroups>> {
+        tracing::info!(target: LOGGER, "[collect] Documents left to the model's document_search tool");
+        Ok(None)
+    }
+    fn search_feedback(&self, query: &str, n_results: usize) -> anyhow::Result<Vec<DocumentChunk>> {
+        self.0.search_feedback(query, n_results)
+    }
+    fn search_workspace(
+        &self,
+        query: &str,
+        work_dir: &str,
+        n_results: usize,
+        conversation_history: Option<&[ConversationTurn]>,
+    ) -> anyhow::Result<Vec<DocumentChunk>> {
+        self.0.search_workspace(query, work_dir, n_results, conversation_history)
+    }
+}
+
 /// A store hit as the explorer reads it: the text, the distance, and the file
 /// it came from (`document_name or document_id`) carried as `document_id`.
 fn chunk_from_result(chunk: crate::db::store::ChunkResult) -> DocumentChunk {

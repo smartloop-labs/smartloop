@@ -21,7 +21,9 @@ use std::sync::Arc;
 
 use serde_json::{json, Value};
 
+use crate::agents::document_tools;
 use crate::agents::fetch_agent::FetchAgent;
+use crate::agents::image_tools;
 use crate::agents::web_search_agent::{ProgressCallback, WebSearchAgent};
 use crate::search::providers::SearchProviderError;
 
@@ -133,6 +135,14 @@ pub fn guidance(ours: &[String]) -> Option<String> {
     if has(WEB_FETCH) {
         lines.push(format!("To read a page or PDF whose URL you have, call the `{WEB_FETCH}` tool."));
     }
+    // The project's own documents, when they are searched rather than put in
+    // front of the model (see `document_tools`).
+    if let Some(documents) = document_tools::guidance(ours) {
+        lines.push(documents);
+    }
+    if let Some(images) = image_tools::guidance(ours) {
+        lines.push(images);
+    }
     if lines.is_empty() { None } else { Some(lines.join(" ")) }
 }
 
@@ -167,7 +177,18 @@ pub fn describe(name: &str, arguments: &str) -> String {
             Ok((url, _)) => format!("Reading {}", WebSearchAgent::source_label(&url)),
             Err(_) => "Reading a page".to_string(),
         },
+        other if document_tools::is_document_tool(other) => document_tools::describe(other, arguments),
+        image_tools::IMAGE_CREATE => image_tools::describe(arguments),
         other => format!("Calling {other}"),
+    }
+}
+
+/// `result`, the tool `name`'s, cut to `max_chars` in that tool's words.
+pub fn clip_for(name: &str, result: String, max_chars: usize) -> String {
+    if document_tools::is_document_tool(name) {
+        document_tools::clip(result, max_chars)
+    } else {
+        clip(result, max_chars)
     }
 }
 

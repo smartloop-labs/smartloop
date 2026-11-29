@@ -739,6 +739,7 @@ pub fn app() -> Router {
         .merge(routers::documents_router())
         .merge(routers::projects_router())
         .merge(routers::assets_router())
+        .merge(routers::images_router())
         .merge(routers::mcp_servers_router())
         .merge(routers::mcp_catalog_router())
         .merge(routers::models_router())

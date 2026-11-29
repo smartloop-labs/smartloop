@@ -14,7 +14,7 @@ use parking_lot::RwLock;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::agents::mcp::explorer::EnrichedContext;
+use crate::agents::mcp::explorer::{EnrichedContext, ExplorerSearchService, WithoutDocuments};
 use crate::agents::planner::MCPToolContext;
 use crate::api::services::model_service::ModelService;
 use crate::llms::base_llm::CancelEvent;
@@ -80,9 +80,20 @@ pub struct OrchestratorContext {
     pub request_carries_files: bool,
     /// The request's cancellation signal, set when the client goes away.
     pub cancelled: Option<CancelEvent>,
+    /// The answering model searches the project's documents itself (see
+    /// `agents::document_tools`), so collect and explore leave them alone.
+    pub documents_as_tool: bool,
 }
 
 impl OrchestratorContext {
+    /// The searches collect and explore fan out over: the model service's,
+    /// without the project's documents when the model is to search those
+    /// itself.
+    pub fn search_service(&self) -> Option<Arc<dyn ExplorerSearchService>> {
+        let service = self.model_service.clone()? as Arc<dyn ExplorerSearchService>;
+        Some(if self.documents_as_tool { Arc::new(WithoutDocuments(service)) } else { service })
+    }
+
     /// True once the client has gone away.
     pub fn is_cancelled(&self) -> bool {
         self.cancelled.as_ref().is_some_and(|c| c.load(std::sync::atomic::Ordering::SeqCst))
