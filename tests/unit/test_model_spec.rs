@@ -24,8 +24,8 @@ fn test_seeds_pin_every_built_in_model() {
     let expected: Vec<(&str, &str, i64, f64, Vec<ModelCapability>, Option<&str>)> = vec![
         ("sl-mini", "smartloop-ai/slp-orchestra-mini", 3, 1.0, vec![Text], None),
         ("gemma3-4b", "google/gemma-3-4b-it", 3, 4.0, vec![Text], Some("MTMDChatHandler")),
-        ("gemma4-e2b", "google/gemma-4-e2b-it", 4, 2.0, vec![Text, Vision, Thinking], Some("Gemma4ChatHandler")),
-        ("gemma4-e4b", "google/gemma-4-e4b-it", 4, 4.0, vec![Text, Vision, Thinking], Some("Gemma4ChatHandler")),
+        ("gemma4-e2b", "google/gemma-4-e2b-it", 4, 2.0, vec![Text, Vision, Thinking, Tools], Some("Gemma4ChatHandler")),
+        ("gemma4-e4b", "google/gemma-4-e4b-it", 4, 4.0, vec![Text, Vision, Thinking, Tools], Some("Gemma4ChatHandler")),
         ("qwen2-vl-2b", "Qwen/Qwen2-VL-2B-Instruct", 2, 2.0, vec![Vision], Some("Qwen25VLChatHandler")),
         ("ministral3-3b", "mistralai/Ministral-3-3B-Instruct-2512", 3, 3.0, vec![Text, Vision, Tools], Some("MTMDChatHandler")),
         ("qwen3.5-2b", "Qwen/Qwen3.5-2B", 3, 2.0, vec![Text, Reasoning, Vision, Thinking, Tools], Some("MTMDChatHandler")),
