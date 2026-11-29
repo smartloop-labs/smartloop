@@ -36,8 +36,9 @@ pub fn image_create_tool() -> Value {
             "name": IMAGE_CREATE,
             "description": "Create an image and show it to the user: a diagram, flowchart, chart, icon, logo, \
                             illustration, or a whole poster, banner or infographic with its text laid out, drawn as \
-                            SVG. Give the complete SVG markup, with a viewBox and sizes that fit what it shows. Returns the markdown that displays the image; put that markdown in \
-                            your answer where the image belongs.",
+                            SVG. It draws vector art; it cannot produce a photograph. Give the complete SVG \
+                            markup, with a viewBox and sizes that fit what it shows. Returns the markdown that \
+                            displays the image; put that markdown in your answer where the image belongs.",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -68,8 +69,11 @@ pub fn guidance(ours: &[String]) -> Option<String> {
             "IMAGES: You can make images. When the user asks for a diagram, chart, icon, logo, drawing, poster, \
              banner or infographic, or one would explain the answer better than words, call the `{IMAGE_CREATE}` \
              tool with the SVG and put the markdown it returns in your answer. Draw from what you know and what \
-             the conversation holds: look something up first only when the image needs facts you don't have. Never \
-             paste raw SVG into the answer, and never say you can't create images."
+             the conversation holds: look something up first only when the image needs facts you don't have. What you \
+             make is drawn vector art, not a photograph: when the user asks for a photo or a photorealistic image, \
+             draw the most detailed, shaded version you can and say in one sentence that it is a drawing, since \
+             you can't produce photos. Don't call a drawing photorealistic. Never paste raw SVG into the answer, \
+             and never say you can't create images at all."
         )
     })
 }
