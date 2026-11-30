@@ -233,6 +233,13 @@ pub trait BaseLLM: Send + Sync {
     /// Effective context size in tokens.
     fn get_max_tokens(&self) -> usize;
 
+    /// Device memory the loaded context holds beyond the weights (KV cache,
+    /// recurrent state, compute buffer); `None` for a model that holds none
+    /// here or can't tell.
+    fn context_memory_bytes(&self) -> Option<u64> {
+        None
+    }
+
     /// LangChain `_call`: run the LLM on the given input.
     fn call(&self, prompt: &str, stop: Option<&[String]>, options: CallOptions) -> anyhow::Result<String>;
 

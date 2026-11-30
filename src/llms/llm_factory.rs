@@ -607,7 +607,7 @@ impl LlmFactory {
         // unsupported and makes the load fail, so gate on llama.cpp's
         // compiled backend.
         let flash_attn = chat_handler.is_some() && llama_cpp_has_cuda_backend();
-        let kv_profile = KvProfile::from_gguf(path);
+        let kv_profile = KvProfile::cached(path);
         if kv_profile.is_none() {
             tracing::warn!(target: LOG_TARGET, "No KV profile in the GGUF header of {path}; keeping the default context");
         }
@@ -627,7 +627,7 @@ impl LlmFactory {
                 available_mem_gb,
                 total_mem_gb,
                 model_size_gb,
-                kv_profile.as_ref(),
+                kv_profile.as_deref(),
                 ctx_shape,
                 4096,
             );
@@ -651,7 +651,7 @@ impl LlmFactory {
                         free_gb,
                         total_gb,
                         model_size_gb,
-                        kv_profile.as_ref(),
+                        kv_profile.as_deref(),
                         ctx_shape,
                         n_ctx,
                     );

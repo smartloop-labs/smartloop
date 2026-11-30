@@ -246,8 +246,8 @@ fn skip_value<R: Read + Seek>(r: &mut R, ty: u32) -> Option<()> {
     Some(())
 }
 
-#[cfg(test)]
-pub(crate) mod test_support {
+#[doc(hidden)]
+pub mod test_support {
     //! Builds synthetic GGUF headers for tests.
 
     pub enum V<'a> {
@@ -319,6 +319,25 @@ pub(crate) mod test_support {
         let mut file = tempfile::NamedTempFile::new().unwrap();
         file.write_all(bytes).unwrap();
         file
+    }
+
+    /// Write a GGUF at `path` whose model costs 128KiB of KV cache per
+    /// token (0.5GB per 4096) and nothing else, padded to `size_bytes` to
+    /// stand in for its weights.
+    pub fn write_flat_gguf(path: &std::path::Path, size_bytes: u64) {
+        use std::io::Write;
+        let bytes = header(&[
+            ("general.architecture", V::Str("llama")),
+            ("llama.block_count", V::U32(1)),
+            // No query heads, so no KQ tile is charged without flash attention.
+            ("llama.attention.head_count", V::U32(0)),
+            ("llama.attention.head_count_kv", V::U32(1)),
+            ("llama.attention.key_length", V::U32(32768)),
+            ("llama.attention.value_length", V::U32(32768)),
+        ]);
+        let mut file = std::fs::File::create(path).unwrap();
+        file.write_all(&bytes).unwrap();
+        file.set_len(size_bytes.max(bytes.len() as u64)).unwrap();
     }
 }
 

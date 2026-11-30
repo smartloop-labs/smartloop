@@ -87,7 +87,7 @@ fn test_a_model_without_a_profile_keeps_the_floor() {
 fn test_a_large_models_cap_widens_with_free_vram() {
     // Reported VRAM now reaches the large-model cap: 16384 is its floor, not
     // its size, on a 40GB GPU with a 16GB model.
-    let cap = widened_ctx_cap(16384, Some(262144), 38.0, 40.0, 16.0, 1.0);
+    let cap = widened_ctx_cap(16384, Some(262144), 38.0, 40.0, 16.0, 1.0, &dense(), SHAPE);
     assert!(cap > 16384, "{cap}");
     assert!(cap <= 131072, "{cap}");
 }

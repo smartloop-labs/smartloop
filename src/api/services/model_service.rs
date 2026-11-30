@@ -46,6 +46,8 @@ use crate::db::workspace_indexer::{WORKSPACE_COLLECTION, WorkspaceIndexer};
 use crate::feedback_store::{ConversationTurn, FeedbackEntry, FeedbackStore, Rating};
 use crate::llms::base_llm::{BaseLLM, CallOptions, CancelEvent, ChatMessage, GenerationStream};
 use crate::llms::cloud_llm::CloudLLM;
+use crate::llms::kv_profile::{ContextShape, KvProfile};
+use crate::llms::llama::MAX_N_UBATCH;
 use crate::llms::llm_factory::{LlamaInstanceOptions, LlmFactory};
 use crate::utils::timing;
 use crate::llms::thinking::strip_thinking;
@@ -78,15 +80,23 @@ pub fn settings() -> &'static AppSettings {
     &SETTINGS
 }
 
-/// KV cache the fit check counts per 4096 tokens of window.
-const KV_GB_PER_4K: f64 = 0.5;
 /// Per-process overhead the fit check counts on top of the weights.
 const LOAD_OVERHEAD_GB: f64 = 0.7;
 
+const GIB: f64 = 1024.0 * 1024.0 * 1024.0;
+
+/// The shape a large or capability model's context loads with: one
+/// sequence, and flash attention off as on every text load.
+pub fn large_model_ctx_shape() -> ContextShape {
+    ContextShape::single(MAX_N_UBATCH as u32, false)
+}
+
 /// The window for a model of `model_gb` declaring `context_length`, with
-/// `free_gb` of `total_gb` free and `reserve_gb` kept back: the widest
-/// multiple of 4096 that fits, no wider than the model declares nor than an
-/// auto-sized load is ever given, and never below `base_cap`.
+/// `free_gb` of `total_gb` free and `reserve_gb` kept back: the widest that
+/// fits at the cost `profile` gives a context of `shape`, no wider than the
+/// model declares nor than an auto-sized load is ever given, and never below
+/// `base_cap`.
+#[allow(clippy::too_many_arguments)]
 pub fn widened_ctx_cap(
     base_cap: i64,
     context_length: Option<u32>,
@@ -94,14 +104,16 @@ pub fn widened_ctx_cap(
     total_gb: f64,
     model_gb: f64,
     reserve_gb: f64,
+    profile: &KvProfile,
+    shape: ContextShape,
 ) -> i64 {
     let Some(declared) = context_length.filter(|n| *n > 0) else {
         return base_cap;
     };
-    let spare_gb = free_gb - reserve_gb - model_gb - LOAD_OVERHEAD_GB;
-    let fits = if spare_gb > 0.0 { (spare_gb / KV_GB_PER_4K).floor() as i64 * 4096 } else { 0 };
-    let ceiling = LlmFactory::auto_ctx_ceiling(total_gb) as i64;
-    fits.min(i64::from(declared)).min(ceiling).max(base_cap)
+    let spare_gb = (free_gb - reserve_gb - model_gb - LOAD_OVERHEAD_GB).max(0.0);
+    let ceiling = (LlmFactory::auto_ctx_ceiling(total_gb) as u64).min(u64::from(declared));
+    let fits = profile.ctx_for_budget((spare_gb * GIB) as u64, shape, 0, ceiling);
+    i64::try_from(fits).unwrap_or(i64::MAX).max(base_cap)
 }
 
 /// How to describe an `llm_large_n_ctx_cap` value in a log line.
@@ -2562,11 +2574,12 @@ impl ModelService {
         let reserve_gb = reserve_gb.unwrap_or_else(|| AppSettings::new().llm_large_fit_reserve_gb);
         // 0 = no cap — the factory auto-sizes the model's context from live
         // available memory, so the KV cache fits by construction.  Only the
-        // bare weights + overhead footprint can veto here; estimate no KV
-        // cache.  (Estimating it at the device bound instead over-counts and
-        // rejects every capable model on a tight box.)
-        let est_ctx = if cap > 0 { cap } else { 0 };
-        let kv_gb = Self::kv_gb(est_ctx as usize);
+        // weights, overhead and the context's fixed costs can veto here;
+        // estimate no per-token cache.  (Estimating it at the device bound
+        // instead over-counts and rejects every capable model on a tight box.)
+        let est_ctx = if cap > 0 { cap as u64 } else { 0 };
+        let kv_gb = KvProfile::cached(gguf_path)
+            .map_or(0.0, |p| p.estimate(est_ctx, large_model_ctx_shape()).total() as f64 / GIB);
         let footprint_gb = model_gb + kv_gb + LOAD_OVERHEAD_GB;
         if footprint_gb + reserve_gb > free_gb {
             // Only suggest the cap when there is a cap to lower.  Uncapped,
@@ -2607,8 +2620,9 @@ impl ModelService {
     /// models already claimed (counted here, since an allocated but untouched
     /// cache doesn't show as used memory yet; leaving it out is how two models
     /// loaded back to back once each sized for the whole device).  A model
-    /// whose window isn't declared, or a device whose memory can't be read,
-    /// keeps `base_cap`; 0 (no cap) stays uncapped.
+    /// whose window isn't declared, whose GGUF header can't be profiled, or a
+    /// device whose memory can't be read, keeps `base_cap`; 0 (no cap) stays
+    /// uncapped.
     pub fn large_ctx_cap(
         &self,
         gguf_path: &str,
@@ -2626,36 +2640,43 @@ impl ModelService {
         let Ok(meta) = std::fs::metadata(gguf_path) else {
             return base_cap;
         };
-        let model_gb = meta.len() as f64 / 1024f64.powi(3);
+        let Some(profile) = KvProfile::cached(gguf_path) else {
+            return base_cap;
+        };
+        let model_gb = meta.len() as f64 / GIB;
         let reserve_gb = reserve_gb.unwrap_or_else(|| AppSettings::new().llm_large_fit_reserve_gb);
-        let claimed_gb = Self::kv_gb(self.resident_ctx_tokens(model_name));
-        widened_ctx_cap(base_cap, context_length, free_gb - claimed_gb, total_gb, model_gb, reserve_gb)
+        let claimed_gb = self.resident_context_bytes(model_name) as f64 / GIB;
+        widened_ctx_cap(
+            base_cap,
+            context_length,
+            free_gb - claimed_gb,
+            total_gb,
+            model_gb,
+            reserve_gb,
+            &profile,
+            large_model_ctx_shape(),
+        )
     }
 
-    /// Estimated KV-cache size of a `tokens` window, as the fit check counts it.
-    fn kv_gb(tokens: usize) -> f64 {
-        KV_GB_PER_4K * (tokens as f64 / 4096.0)
-    }
-
-    /// Context tokens held by the resident large and capability models other
-    /// than `model_name`.
-    fn resident_ctx_tokens(&self, model_name: &str) -> usize {
+    /// Context memory held by the resident large and capability models other
+    /// than `model_name`, each at its own model's cost.
+    fn resident_context_bytes(&self, model_name: &str) -> u64 {
         let canonical = canonical_model_name(model_name);
-        let mut tokens = 0;
+        let mut bytes = 0;
         if let (Some(llm), Some(name)) = (self.large_llm.read().clone(), self.large_model_name.read().clone()) {
             if canonical_model_name(&name) != canonical {
-                tokens += llm.get_max_tokens();
+                bytes += llm.context_memory_bytes().unwrap_or(0);
             }
         }
         for (name, slot) in self.cap_llms.lock().iter() {
             if let CachedLlm::Loaded(llm) = slot {
                 let same_as_large = self.large_llm.read().as_ref().is_some_and(|large| Arc::ptr_eq(large, llm));
                 if canonical_model_name(name) != canonical && !same_as_large {
-                    tokens += llm.get_max_tokens();
+                    bytes += llm.context_memory_bytes().unwrap_or(0);
                 }
             }
         }
-        tokens
+        bytes
     }
 
     /// The window a local model runs with on this machine: the resident

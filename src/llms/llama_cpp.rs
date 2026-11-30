@@ -18,6 +18,8 @@ use crate::llms::base_llm::{
     BaseLLM, BatchPrompt, CallOptions, CancelEvent, ChatMessage, GenerationChunk, GenerationStream, LlmUsage,
     clean_reply,
 };
+use crate::llms::kv_profile::{ContextShape, KvProfile};
+use crate::llms::llama::MAX_N_UBATCH;
 use crate::llms::llama::batch::capture_prompt;
 use crate::llms::thinking::{ThinkingFilter, strip_thinking};
 use crate::llms::tool_calls::{split_messages, split_tools, template_renders_tools};
@@ -808,6 +810,12 @@ impl BaseLLM for LlamaCpp {
             return n_ctx.min(n_ctx_train);
         }
         n_ctx
+    }
+
+    fn context_memory_bytes(&self) -> Option<u64> {
+        let profile = KvProfile::cached(&self.model.model_path())?;
+        let shape = ContextShape::single(MAX_N_UBATCH as u32, self.model.flash_attn());
+        Some(profile.estimate(self.model.n_ctx() as u64, shape).total())
     }
 
     fn call(&self, prompt: &str, _stop: Option<&[String]>, options: CallOptions) -> anyhow::Result<String> {

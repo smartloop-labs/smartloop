@@ -4,9 +4,19 @@
 //! The layer rules mirror llama.cpp's hparams loading and
 //! `llama_model::create_memory` for the vendored llama-cpp-sys-2.
 
+use std::collections::HashMap;
+use std::sync::Arc;
+use std::time::SystemTime;
+
+use once_cell::sync::Lazy;
+use parking_lot::Mutex;
+
 use crate::llms::gguf_header::GgufHeader;
 
 const LOG_TARGET: &str = "smartloop.llms.kv_profile";
+
+/// A file's size and modification time, to tell when it changed.
+type FileStamp = (u64, Option<SystemTime>);
 
 /// Bytes per K/V element; the cache type is never overridden, so f16.
 const KV_ELEM_BYTES: u64 = 2;
@@ -151,6 +161,22 @@ impl KvProfile {
     /// lacks the layer count.
     pub fn from_gguf(path: &str) -> Option<Self> {
         Self::from_header(&GgufHeader::read(path)?)
+    }
+
+    /// [`Self::from_gguf`], remembered per path until the file's size or
+    /// modification time changes.
+    pub fn cached(path: &str) -> Option<Arc<Self>> {
+        static CACHE: Lazy<Mutex<HashMap<String, (FileStamp, Option<Arc<KvProfile>>)>>> = Lazy::new(Default::default);
+        let meta = std::fs::metadata(path).ok()?;
+        let stamp = (meta.len(), meta.modified().ok());
+        if let Some((seen, profile)) = CACHE.lock().get(path) {
+            if *seen == stamp {
+                return profile.clone();
+            }
+        }
+        let profile = Self::from_gguf(path).map(Arc::new);
+        CACHE.lock().insert(path.to_string(), (stamp, profile.clone()));
+        profile
     }
 
     pub fn from_header(h: &GgufHeader) -> Option<Self> {

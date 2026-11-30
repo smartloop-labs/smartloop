@@ -8,12 +8,12 @@
 //! the cap") cannot help when the cap is already unset: uncapped, the KV cache
 //! is estimated at zero, so the figure quoted is bare weights plus overhead.
 
-use std::fs::File;
 use std::sync::Arc;
 
 use serial_test::serial;
 
 use smartloop::api::services::model_service::{ModelServiceHooks, n_ctx_desc};
+use smartloop::llms::gguf_header::test_support::write_flat_gguf;
 use smartloop::workspace::{Workspace, WorkspaceModel};
 
 use crate::shared::model_service_a::{attach_workspace, bare_service, capture_logs};
@@ -34,9 +34,7 @@ fn test_a_real_cap_is_printed() {
 fn warn(cap: i64) -> (bool, String) {
     let dir = tempfile::tempdir().expect("tempdir");
     let gguf = dir.path().join("e2b.gguf");
-    File::create(&gguf)
-        .and_then(|f| f.set_len((3.2 * 1024f64.powi(3)) as u64))
-        .expect("sparse gguf");
+    write_flat_gguf(&gguf, (3.2 * 1024f64.powi(3)) as u64);
 
     let svc = bare_service();
     svc.set_hooks(ModelServiceHooks {
