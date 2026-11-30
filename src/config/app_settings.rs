@@ -125,6 +125,10 @@ pub struct AppSettings {
     pub embedding_gguf_file: String,
     /// `SLP_EMBEDDING_GGUF_BASE_URL` — download base; empty falls back to HF.
     pub embedding_gguf_base_url: String,
+    /// `SLP_SPEECH_MODEL_FILE` — the Whisper model `slp-speech` runs (a ggml file).
+    pub speech_model_file: String,
+    /// `SLP_SPEECH_MODEL_BASE_URL` — where that file is downloaded from.
+    pub speech_model_base_url: String,
     /// `SLP_VISION_ENABLED`
     pub vision_enabled: bool,
     /// `SLP_CLOUD_FALLBACK` — run a model in the cloud when its local copy
@@ -215,6 +219,8 @@ impl AppSettings {
             embedding_gguf_repo: "gpustack/bge-m3-GGUF".to_string(),
             embedding_gguf_file: "bge-m3-Q4_K_M.gguf".to_string(),
             embedding_gguf_base_url: "https://dl.smartloop.ai/embeddings".to_string(),
+            speech_model_file: "ggml-base-q5_1.bin".to_string(),
+            speech_model_base_url: "https://dl.smartloop.ai/speech".to_string(),
             vision_enabled: true,
             cloud_fallback: true,
             vision_ocr_min_chars_per_page: 100,
@@ -291,6 +297,8 @@ impl AppSettings {
             embedding_gguf_repo: r.string("slp_embedding_gguf_repo", d.embedding_gguf_repo)?,
             embedding_gguf_file: r.string("slp_embedding_gguf_file", d.embedding_gguf_file)?,
             embedding_gguf_base_url: r.string("slp_embedding_gguf_base_url", d.embedding_gguf_base_url)?,
+            speech_model_file: r.string("slp_speech_model_file", d.speech_model_file)?,
+            speech_model_base_url: r.string("slp_speech_model_base_url", d.speech_model_base_url)?,
             vision_enabled: r.boolean("slp_vision_enabled", d.vision_enabled)?,
             cloud_fallback: r.boolean("slp_cloud_fallback", d.cloud_fallback)?,
             vision_ocr_min_chars_per_page: r.int("slp_vision_ocr_min_chars_per_page", d.vision_ocr_min_chars_per_page)?,

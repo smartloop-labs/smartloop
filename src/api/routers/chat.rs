@@ -29,6 +29,7 @@ use tokio::task::JoinHandle;
 
 use crate::agents::orchestration::skill_processor::SkillProcessor;
 use crate::agents::document_tools;
+use crate::agents::connection_tools;
 use crate::agents::image_tools;
 use crate::agents::web_tools;
 use crate::api::model::{
@@ -101,6 +102,9 @@ pub struct OrchestrateArgs {
     pub cancelled: Option<CancelEvent>,
     pub requested_skill: Option<String>,
     pub current_date: Option<String>,
+    /// The answering model is offered the connections' tools itself (see
+    /// [`connection_tools`]), so nothing is planned over them ahead of it.
+    pub connections_as_tools: bool,
 }
 
 /// Result of [`ChatService::orchestrate`]:
@@ -208,6 +212,19 @@ pub trait ChatService: Send + Sync {
     /// here rather than handed to the client.
     fn framework_tools(&self) -> Vec<Value> {
         Vec::new()
+    }
+    /// The tools of the user's connections (their MCP servers), offered to a
+    /// model that calls tools beside the framework's own (see
+    /// [`connection_tools`]); none when they don't fit its window.  Their
+    /// calls are run through [`Self::run_framework_tool`].
+    fn connection_tools(&self) -> Vec<Value> {
+        Vec::new()
+    }
+    /// `text`, a model's answer, with any picture it wrote into it as SVG
+    /// kept and shown as the image tool would have had it (see
+    /// [`image_tools::drawn`]).  Blocking (a file write).
+    fn draw_written_images(&self, text: &str) -> String {
+        text.to_string()
     }
     /// Run the framework's tool `name` with the model's `arguments` (a JSON
     /// object, as text): what goes back to the model.  Blocking.  `said`
@@ -335,6 +352,7 @@ impl ChatService for ModelService {
                 args.cancelled,
                 args.requested_skill.as_deref(),
                 args.current_date.as_deref(),
+                args.connections_as_tools,
             );
         let citations = citations.map(|list| {
             list.into_iter()
@@ -433,6 +451,13 @@ impl ChatService for ModelService {
         }
         tools
     }
+    fn draw_written_images(&self, text: &str) -> String {
+        image_tools::drawn(text, &image_tools::images_dir(), image_port())
+    }
+    fn connection_tools(&self) -> Vec<Value> {
+        let reserved: Vec<String> = self.framework_tools().iter().map(|t| web_tools::tool_name(t).to_string()).collect();
+        ModelService::offered_connection_tools(self, &reserved).map(|(offered, _)| offered.tools).unwrap_or_default()
+    }
     fn run_framework_tool(&self, name: &str, arguments: &str, said: Box<dyn Fn(&str) + Send + Sync>) -> String {
         self.run_framework_tool_cited(name, arguments, said).0
     }
@@ -448,6 +473,13 @@ impl ChatService for ModelService {
         if image_tools::is_image_tool(name) {
             let result = image_tools::run(arguments, &image_tools::images_dir(), image_port());
             return (result, Vec::new());
+        }
+        if !web_tools::is_builtin(name) {
+            let reserved: Vec<String> =
+                self.framework_tools().iter().map(|t| web_tools::tool_name(t).to_string()).collect();
+            if let Some(result) = ModelService::run_connection_tool(self, name, arguments, &reserved, &*said) {
+                return (result, Vec::new());
+            }
         }
         (web_tools::run(name, arguments, said), Vec::new())
     }
@@ -810,6 +842,14 @@ pub fn response_tier(context: &Option<String>, coding: bool) -> Option<&'static 
     (coding || truthy(context)).then_some(ANSWER_TIER)
 }
 
+/// [`response_tier`], for a turn the planner routed to `routed`: one it sent
+/// to the answer tier is answered there whether or not anything was gathered
+/// for it.  A selected model answers a plain question too, and it is the model
+/// the tools were checked against.
+pub fn routed_response_tier(context: &Option<String>, coding: bool, routed: Option<&str>) -> Option<&'static str> {
+    if routed == Some(ANSWER_TIER) { Some(ANSWER_TIER) } else { response_tier(context, coding) }
+}
+
 /// Python truthiness of an optional list of asset ids.
 fn has_items(list: &Option<Vec<String>>) -> bool {
     list.as_ref().is_some_and(|l| !l.is_empty())
@@ -948,6 +988,15 @@ pub const MAX_FRAMEWORK_TOOL_ROUNDS: usize = 3;
 const ANSWER_NOW: &str =
     "Answer my question now, from what your lookups returned. Do not call a tool again.";
 
+/// The same, on a turn that can still draw: looking things up is over, the
+/// image the user asked for is not.
+const ANSWER_OR_DRAW_NOW: &str = "Answer my question now, from what your lookups returned. Do not search or read \
+     again. If I asked for an image, draw it now with the `image_create` tool.";
+
+/// How many rounds past its lookups a turn may spend drawing: the image, and
+/// once more when the first try came back with an error to put right.
+pub const DRAWING_ROUNDS: usize = 2;
+
 /// What a turn says when its lookups ran and the model still wrote no answer.
 const NO_ANSWER_AFTER_LOOKUPS: &str =
     "I looked this up but couldn't put an answer together from what came back. Try asking again, or more specifically.";
@@ -1085,7 +1134,18 @@ pub fn streamable_end(reply: &str) -> usize {
     }
 }
 
-/// What's left to send of a reply once it is complete, `shown` bytes of it
+/// What to say of a reply that has gone quiet because the model is writing a
+/// call, which never shows: the tool it is calling, of those in `names`.  A
+/// picture is the long one, its whole markup written as the call's argument.
+/// `None` while no call has started, or none that names a tool yet.
+pub fn writing_call(reply: &str, names: &[String]) -> Option<String> {
+    let at = call_markers().filter_map(|m| reply.find(m)).min()?;
+    let call = &reply[at..];
+    let name = names.iter().filter_map(|name| Some((call.find(name.as_str())?, name))).min()?.1;
+    Some(if image_tools::is_image_tool(name) { "Drawing the image…".to_string() } else { format!("Preparing {name}…") })
+}
+
+
 /// already streamed, and the calls it wrote: the text after its calls, or the
 /// held-back tail when what looked like the start of a call wasn't one.
 pub fn held_back_tail(reply: &str, shown: usize) -> (String, Vec<Value>) {
@@ -3020,8 +3080,22 @@ fn stream_chunks_inner(
         // a tool of the same name has replaced the framework's, and runs it.
         // They are offered on every turn, with no switch: whether to search is
         // the model's to decide, call by call.
+        let mut framework_tools = svc.framework_tools();
+        // The user's connections, to a model that calls tools: it reaches for
+        // Linear as it reaches for a search.  Any other model has them
+        // planned over and called for it, by the orchestrator.
+        let connection_tools = {
+            let check = svc.model_client();
+            if run_blocking(move || takes_client_tools(&*check, Some(ANSWER_TIER))).await {
+                svc.connection_tools()
+            } else {
+                Vec::new()
+            }
+        };
+        let connections_as_tools = !connection_tools.is_empty();
+        framework_tools.extend(connection_tools);
         let (turn_tools, framework_tool_names) =
-            web_tools::offered(client_tools.as_deref().unwrap_or_default(), svc.framework_tools());
+            web_tools::offered(client_tools.as_deref().unwrap_or_default(), framework_tools);
         let turn_tools = Some(turn_tools).filter(|t| !t.is_empty());
         let continuing = !tool_rounds.is_empty();
 
@@ -3164,10 +3238,27 @@ fn stream_chunks_inner(
         // completion too is harmless — everything has finished by then.
         let _cancel_on_drop = CancelOnDrop(cancelled.clone());
 
+        // The one model the user selected can't run on this machine: say why
+        // and stop, rather than answer on another model as though it were it.
+        let fit_check = svc.model_client();
+        if let Some(why) = run_blocking(move || fit_check.unavailable_model().ok().flatten()).await {
+            tracing::warn!(target: LOG_TARGET, "[models] the selected model can't run: {why}");
+            yield status_event("model", "error", "The selected model can't run on this computer");
+            yield chunk_frame(
+                &stream_model,
+                DeltaContent { role: Some("assistant".to_string()), ..Default::default() },
+                None,
+            );
+            yield chunk_frame(&stream_model, content_delta(why), Some("stop"));
+            yield "data: [DONE]\n\n".to_string();
+            return;
+        }
+
         // Orchestrator handles vector search, MCP tools, and explore in one step
         let mut orchestrator_context: Option<String> = None;
         // Only a coding client sends tool rounds.
         let mut classified_coding = continuing;
+        let mut routed_capability: Option<String> = None;
         let mut citations: Option<Vec<CitationDict>> = None;
         let mut is_mutation = false;
         // A tool round continues the turn without re-orchestrating, but the
@@ -3217,6 +3308,7 @@ fn stream_chunks_inner(
                 cancelled: Some(cancelled.clone()),
                 requested_skill: requested_skill.clone(),
                 current_date: Some(request_current_date(&request)),
+                connections_as_tools,
             };
             // `bind` carries this request's project into the worker: a thread
             // hop does not copy the binding, and everything the orchestrator
@@ -3309,6 +3401,7 @@ fn stream_chunks_inner(
                 }
             };
             drop(orchestrate_timer);
+            routed_capability = outcome.capability.clone();
             orchestrator_context = outcome.context;
             classified_coding = outcome.coding;
             citations = outcome.citations;
@@ -3396,7 +3489,11 @@ fn stream_chunks_inner(
         // handed them is: on the answer tier, which is the model the tools
         // were checked against.
         let response_capability =
-            if documents_as_tool { Some(ANSWER_TIER) } else { response_tier(&orchestrator_context, classified_coding) };
+            if documents_as_tool || connections_as_tools {
+                Some(ANSWER_TIER)
+            } else {
+                routed_response_tier(&orchestrator_context, classified_coding, routed_capability.as_deref())
+            };
         tracing::info!(
             target: LOG_TARGET,
             "[response] coding={} context={} → {}",
@@ -3574,20 +3671,41 @@ fn stream_chunks_inner(
                     .iter()
                     .map(|tool| web_tools::tool_name(tool).to_string())
                     .collect();
+                // Work in a connection takes more steps than a lookup does.
+                let max_framework_rounds =
+                    if connections_as_tools { connection_tools::MAX_ROUNDS } else { MAX_FRAMEWORK_TOOL_ROUNDS };
+                let draws = framework_tool_names.iter().any(|n| image_tools::is_image_tool(n));
+                let offered_names: Vec<String> = tools.iter().map(|tool| web_tools::tool_name(tool).to_string()).collect();
                 loop {
                     // Past the limit the framework's tools are withdrawn: the
                     // model has what its lookups returned, and what is left is
                     // to answer.
-                    let closing = framework_rounds >= MAX_FRAMEWORK_TOOL_ROUNDS;
+                    let closing = framework_rounds >= max_framework_rounds;
+                    // Drawing is not a lookup: a model that spent its rounds
+                    // reading still has the image it was asked for to make.
+                    let may_draw = draws && framework_rounds < max_framework_rounds + DRAWING_ROUNDS;
+                    let ours_now = |name: &str| {
+                        framework_tool_names.iter().any(|n| n == name)
+                            && (!closing || (may_draw && image_tools::is_image_tool(name)))
+                    };
                     let full = if closing {
                         let kept: Vec<Value> = tools
                             .iter()
-                            .filter(|tool| !framework_tool_names.iter().any(|name| name == web_tools::tool_name(tool)))
+                            .filter(|tool| {
+                                let name = web_tools::tool_name(tool);
+                                ours_now(name) || !framework_tool_names.iter().any(|n| n == name)
+                            })
                             .cloned()
                             .collect();
                         let mut rounds = tool_rounds.clone();
-                        rounds.push(json!({"role": "user", "content": ANSWER_NOW}));
-                        client_tool_prompt(&prompt, &rounds, &kept)
+                        if may_draw {
+                            rounds.push(json!({"role": "user", "content": ANSWER_OR_DRAW_NOW}));
+                            let drawing = [image_tools::IMAGE_CREATE.to_string()];
+                            client_tool_prompt(&web_tools::with_guidance(&prompt, &drawing), &rounds, &kept)
+                        } else {
+                            rounds.push(json!({"role": "user", "content": ANSWER_NOW}));
+                            client_tool_prompt(&prompt, &rounds, &kept)
+                        }
                     } else {
                         client_tool_prompt(&tools_prompt, &tool_rounds, &tools)
                     };
@@ -3631,7 +3749,10 @@ fn stream_chunks_inner(
                         match tokio::time::timeout(TOOL_TURN_STATUS_EVERY, text_rx.recv()).await {
                             // Quiet a while (thinking, or writing a long call):
                             // say it is still going.
-                            Err(_) => yield status_event("streaming", "processing", &waiting),
+                            Err(_) => {
+                                let writing = writing_call(&reply, &offered_names);
+                                yield status_event("streaming", "processing", writing.as_deref().unwrap_or(&waiting));
+                            }
                             Ok(None) => break,
                             Ok(Some(Err(e))) => {
                                 failure = Some(e);
@@ -3643,7 +3764,13 @@ fn stream_chunks_inner(
                                 }
                                 reply.push_str(&text);
                                 // Up to any tool-call markup, which never shows.
-                                let safe = streamable_end(&reply);
+                                let mut safe = streamable_end(&reply);
+                                // And up to a picture written into the
+                                // answer rather than drawn with the tool,
+                                // which is shown as the image once whole.
+                                if draws {
+                                    safe = safe.min(image_tools::showable_end(&reply[..safe]));
+                                }
                                 if safe > shown {
                                     if !parted && !reply[shown..safe].trim().is_empty() {
                                         parted = true;
@@ -3679,6 +3806,17 @@ fn stream_chunks_inner(
                         break;
                     }
 
+                    // A picture the model wrote into its answer is drawn: the
+                    // text before any call, which is all that is shown.
+                    if draws && reply[shown..].to_ascii_lowercase().contains("<svg") {
+                        let text_end = streamable_end(&reply);
+                        if text_end > shown {
+                            let draw_svc = svc.clone();
+                            let written = reply[shown..text_end].to_string();
+                            let drawn = run_blocking(move || draw_svc.draw_written_images(&written)).await;
+                            reply = format!("{}{}{}", &reply[..shown], drawn, &reply[text_end..]);
+                        }
+                    }
                     // What the model said after its calls, if anything.
                     let (rest, calls) = held_back_tail(&reply, shown);
                     if !rest.is_empty() {
@@ -3713,7 +3851,7 @@ fn stream_chunks_inner(
                     let (mut ours, mut theirs, mut stray) = (Vec::new(), Vec::new(), Vec::new());
                     for call in calls {
                         let name = web_tools::tool_name(&call);
-                        if !closing && framework_tool_names.iter().any(|n| n == name) {
+                        if ours_now(name) {
                             ours.push(call);
                         } else if client_tool_names.iter().any(|n| n == name) {
                             theirs.push(call);
@@ -4403,6 +4541,7 @@ async fn complete_body(
     // Orchestrator handles vector search, MCP tools, and explore in one step
     let mut orchestrator_context: Option<String> = None;
     let mut classified_coding = false;
+    let mut routed_capability: Option<String> = None;
     let mut tool_error: Option<String> = None;
     let mut citations: Option<Vec<CitationDict>> = None;
     let mut is_mutation = false;
@@ -4420,6 +4559,7 @@ async fn complete_body(
         let orchestrate_timer = timing::timer("chat.orchestrate");
         let outcome = run_on_executor(move || orchestrate_svc.orchestrate(args)).await??;
         drop(orchestrate_timer);
+        routed_capability = outcome.capability.clone();
         orchestrator_context = outcome.context;
         classified_coding = outcome.coding;
         tool_error = outcome.error;
@@ -4500,7 +4640,8 @@ async fn complete_body(
     // A stream has chunks to reset the budget, so it only ever measures
     // silence; a non-streaming call has no progress signal at all, so the same
     // number necessarily bounds the whole generation.
-    let response_capability = response_tier(&orchestrator_context, classified_coding);
+    let response_capability =
+        routed_response_tier(&orchestrator_context, classified_coding, routed_capability.as_deref());
     tracing::info!(
         target: LOG_TARGET,
         "[response] coding={} context={} → {}",

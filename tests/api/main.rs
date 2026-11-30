@@ -5,6 +5,7 @@
 mod shared;
 
 mod common;
+mod test_audio;
 mod test_auth;
 mod test_download_cancel;
 mod test_download_progress;

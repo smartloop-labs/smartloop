@@ -24,6 +24,7 @@ pub mod paths;
 pub mod platform;
 pub mod search;
 pub mod server;
+pub mod speech;
 pub mod supervisor;
 pub mod tasks;
 pub mod trainer;

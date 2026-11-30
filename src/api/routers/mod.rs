@@ -6,6 +6,7 @@
 
 pub mod _errors;
 pub mod assets;
+pub mod audio;
 pub mod auth;
 pub mod chat;
 pub mod chat_summary;
@@ -31,6 +32,7 @@ pub use assets::router as assets_router;
 pub use auth::router as auth_router;
 pub use chat::router as chat_router;
 pub use chat_summary::router as chat_summary_router;
+pub use audio::router as audio_router;
 pub use cloud_usage::router as cloud_usage_router;
 pub use documents::router as documents_router;
 pub use downloads::router as downloads_router;

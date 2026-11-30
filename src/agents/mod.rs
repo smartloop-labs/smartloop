@@ -1,6 +1,7 @@
 //! Port of `smartloop/agents/__init__.py`.
 
 pub mod agent;
+pub mod connection_tools;
 pub mod dag_executor;
 pub mod document_tools;
 pub mod fetch_agent;

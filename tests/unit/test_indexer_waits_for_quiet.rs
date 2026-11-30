@@ -250,6 +250,12 @@ mod test_the_idle_reading_comes_from_the_right_process {
         ) -> Result<Response<pb::StringReply>, Status> {
             unimplemented()
         }
+        async fn unavailable_model(
+            &self,
+            _: Request<pb::ModelLabelRequest>,
+        ) -> Result<Response<pb::StringReply>, Status> {
+            unimplemented()
+        }
         async fn count_tokens(
             &self,
             _: Request<pb::CountTokensRequest>,

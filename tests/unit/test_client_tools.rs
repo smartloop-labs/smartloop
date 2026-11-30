@@ -13,8 +13,8 @@ use smartloop::api::model::chat::{ChatCompletionRequest, ChatMessage, Role};
 use parking_lot::Mutex;
 use smartloop::agents::{document_tools, image_tools, web_tools};
 use smartloop::api::routers::chat::{
-    merge_citations, reply_tool_calls, split_tool_rounds, stream_chunks, streamable_end, ChatService, CitationDict,
-    MAX_FRAMEWORK_TOOL_ROUNDS,
+    merge_citations, reply_tool_calls, split_tool_rounds, stream_chunks, streamable_end, writing_call, ChatService, CitationDict,
+    DRAWING_ROUNDS, MAX_FRAMEWORK_TOOL_ROUNDS,
 };
 use smartloop::model::spec::MODEL_SPECS;
 
@@ -216,6 +216,22 @@ fn test_markup_and_a_tail_that_may_start_it_are_held_back() {
     assert_eq!(streamable_end("Let me look.\n<too"), 13, "may be the start of <tool_call>");
     assert_eq!(streamable_end("a < b"), 5, "a plain < is shown");
     assert_eq!(streamable_end("x<function=bash>"), 1);
+}
+
+#[test]
+fn test_a_quiet_reply_says_which_call_it_is_writing() {
+    let names: Vec<String> = ["web_search", "web_fetch", "image_create"].iter().map(|n| n.to_string()).collect();
+    assert_eq!(writing_call("Let me draw it. image_create", &names), None, "no call yet");
+    assert_eq!(writing_call("<tool_call>\n{\"na", &names), None, "no name yet");
+    assert_eq!(
+        writing_call("Sure.\n<tool_call>\n{\"name\": \"image_create\", \"arguments\": {\"svg\": \"<svg", &names).as_deref(),
+        Some("Drawing the image…")
+    );
+    assert_eq!(
+        writing_call("<tool_call>{\"name\": \"web_fetch\", \"arguments\": {\"url\": \"x/web_search", &names).as_deref(),
+        Some("Preparing web_fetch…")
+    );
+    assert_eq!(writing_call("[TOOL_CALLS]image_create[ARGS]{", &names).as_deref(), Some("Drawing the image…"));
 }
 
 /// A model answering without the tools that writes a call in its own markup
@@ -552,4 +568,147 @@ async fn test_a_model_that_calls_tools_is_offered_the_image_tool() {
     assert!(prompts[0].contains("IMAGES: You can make images."), "{}", prompts[0]);
     assert!(prompts[1].contains("result of image_create"), "{}", prompts[1]);
     assert_eq!(text(&events), "Here it is.");
+}
+
+/// A model that spends its rounds reading before it draws still gets to draw:
+/// the lookups are over, the image is what was asked for.
+#[tokio::test]
+#[serial]
+async fn test_a_model_that_read_first_can_still_draw() {
+    let call = "<tool_call>{\"name\": \"image_create\", \"arguments\": {\"svg\": \"<svg></svg>\"}}</tool_call>";
+    let (svc, prompts) = rounds(&[SEARCH_CALL, SEARCH_CALL, SEARCH_CALL, call, "Here it is."]);
+    svc.framework_tools.lock().extend(image_tools::definitions());
+    let events = run(plain_turn(), &svc).await;
+
+    let ran: Vec<String> = svc.framework_tool_calls.lock().iter().map(|c| c.0.clone()).collect();
+    assert_eq!(ran, ["web_search", "web_search", "web_search", "image_create"]);
+    let prompts = prompts.lock().clone();
+    let closing = &prompts[MAX_FRAMEWORK_TOOL_ROUNDS];
+    let offered = closing.split("</slp_tools>").next().unwrap_or_default();
+    assert!(offered.contains("image_create") && !offered.contains("web_search"), "{offered}");
+    assert!(closing.contains("draw it now"), "{closing}");
+    assert!(text(&events).ends_with("Here it is."));
+}
+
+/// One that only ever draws is stopped too.
+#[tokio::test]
+#[serial]
+async fn test_a_model_that_keeps_drawing_is_made_to_answer() {
+    let call = "<tool_call>{\"name\": \"image_create\", \"arguments\": {\"svg\": \"<svg></svg>\"}}</tool_call>";
+    let (svc, prompts) = rounds(&[call]);
+    svc.framework_tools.lock().extend(image_tools::definitions());
+    let events = run(plain_turn(), &svc).await;
+
+    assert_eq!(finish(&events).as_deref(), Some("stop"));
+    assert_eq!(svc.framework_tool_calls.lock().len(), MAX_FRAMEWORK_TOOL_ROUNDS + DRAWING_ROUNDS);
+    assert!(prompts.lock().last().unwrap().starts_with("<slp_tools>[]"), "nothing is offered at the end");
+}
+
+/// A model that writes the picture into its answer, as a small one does
+/// however it is told to call the tool: the user gets the image, not the code.
+#[tokio::test]
+#[serial]
+async fn test_a_picture_written_into_the_answer_is_shown_as_the_image() {
+    let svg = "<svg viewBox=\"0 0 10 10\"><circle cx=\"5\" cy=\"5\" r=\"4\"/></svg>";
+    let (svc, _) = service("ct-cloud", true, &format!("Here is the diagram.\n\n```svg\n{svg}\n```\n\nIt shows a circle."));
+    *svc.framework_tools.lock() = image_tools::definitions();
+    let events = run(plain_turn(), &svc).await;
+
+    assert_eq!(text(&events), "Here is the diagram.\n\n![Image](drawn)\n\nIt shows a circle.");
+    assert!(!deltas(&events).iter().any(|d| d["content"].as_str().is_some_and(|c| c.contains('`') || c.contains("<sv"))));
+    assert_eq!(svc.session_writes.lock()[1].2, "Here is the diagram.\n\n![Image](drawn)\n\nIt shows a circle.");
+
+    // Without the image tool on offer the answer is the model's, as written.
+    let (svc, _) = service("ct-cloud", true, &format!("```svg\n{svg}\n```"));
+    *svc.framework_tools.lock() = web_tools::definitions();
+    assert_eq!(text(&run(plain_turn(), &svc).await), format!("```svg\n{svg}\n```"));
+    assert!(svc.drawn.lock().is_empty());
+}
+
+fn save_issue_tool() -> Value {
+    json!({"type": "function", "function": {"name": "save_issue", "description": "save_issue in Linear",
+        "parameters": {"type": "object", "properties": {"title": {"type": "string"}}, "required": ["title"]}}})
+}
+
+/// The user's connections are the answering model's to call, beside the
+/// framework's tools: nothing is planned over them ahead of it.
+#[tokio::test]
+#[serial]
+async fn test_a_model_that_calls_tools_is_offered_the_connections_tools() {
+    let (svc, prompts) = rounds(&[
+        "<tool_call>{\"name\": \"save_issue\", \"arguments\": {\"title\": \"Slow page\"}}</tool_call>",
+        "Filed ENG-7.",
+    ]);
+    *svc.connection_tools.lock() = vec![save_issue_tool()];
+    let events = run(plain_turn(), &svc).await;
+
+    assert_eq!(text(&events), "Filed ENG-7.");
+    assert!(tool_calls(&events).is_empty(), "the call is run here, not sent to the client");
+    assert_eq!(
+        svc.framework_tool_calls.lock().clone(),
+        vec![("save_issue".to_string(), "{\"title\":\"Slow page\"}".to_string())]
+    );
+    assert_eq!(svc.orchestrate_connections.lock().clone(), vec![true], "the planner leaves them alone");
+    let prompts = prompts.lock().clone();
+    assert!(prompts[0].contains("save_issue") && prompts[0].contains("web_search"), "{}", prompts[0]);
+    assert!(prompts[0].contains("CONNECTIONS: You have tools from the apps the user has connected."), "{}", prompts[0]);
+    assert!(prompts[1].contains("result of save_issue"), "{}", prompts[1]);
+    assert!(statuses(&events).iter().any(|m| m == "Calling save_issue"), "{:?}", statuses(&events));
+}
+
+/// A model that calls no tools has its connections planned over and called
+/// for it, as before.
+#[tokio::test]
+#[serial]
+async fn test_a_model_that_calls_no_tools_leaves_its_connections_to_the_planner() {
+    let (svc, prompts) = service("ct-small", false, "unused");
+    *svc.connection_tools.lock() = vec![save_issue_tool()];
+    let events = run(plain_turn(), &svc).await;
+
+    assert_eq!(text(&events), "plain");
+    assert_eq!(svc.orchestrate_connections.lock().clone(), vec![false]);
+    assert!(prompts.lock().is_empty(), "no tools turn");
+}
+
+/// Work in a connection takes more rounds than a lookup is given.
+#[tokio::test]
+#[serial]
+async fn test_a_turn_with_connections_gets_more_rounds() {
+    let call = "<tool_call>{\"name\": \"save_issue\", \"arguments\": {\"title\": \"x\"}}</tool_call>";
+    let (svc, _) = rounds(&[call, call, call, call, "Done."]);
+    *svc.connection_tools.lock() = vec![save_issue_tool()];
+    let events = run(plain_turn(), &svc).await;
+
+    assert_eq!(text(&events), "Done.");
+    assert_eq!(svc.framework_tool_calls.lock().len(), 4);
+}
+
+// ------------------------------------------------------------------ memory
+
+/// The one model the user chose doesn't fit: they are told so, and nothing
+/// else answers in its place.
+#[tokio::test]
+#[serial]
+async fn test_a_selected_model_that_cannot_run_ends_the_turn_with_why() {
+    let (svc, prompts) = rounds(&["never written"]);
+    *svc.device.unavailable.lock() = Some("**big doesn't fit in this computer's memory**".to_string());
+    let events = run(plain_turn(), &svc).await;
+
+    assert_eq!(text(&events), "**big doesn't fit in this computer's memory**");
+    assert_eq!(finish(&events).as_deref(), Some("stop"));
+    assert!(prompts.lock().is_empty(), "no model is asked anything");
+}
+
+// ------------------------------------------------------------------ the tier
+
+/// A turn the planner sent to the answer tier is answered there with nothing
+/// gathered for it: a selected model answers "draw a cat" itself, and is the
+/// one the tools were checked against.
+#[test]
+fn test_a_turn_routed_to_the_answer_tier_is_answered_there_without_context() {
+    use smartloop::api::routers::chat::routed_response_tier;
+    use smartloop::types::ANSWER_TIER;
+    assert_eq!(routed_response_tier(&None, false, Some(ANSWER_TIER)), Some(ANSWER_TIER));
+    assert_eq!(routed_response_tier(&None, false, None), None);
+    assert_eq!(routed_response_tier(&Some("found".to_string()), false, None), Some(ANSWER_TIER));
 }
