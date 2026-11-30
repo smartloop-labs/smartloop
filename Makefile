@@ -59,7 +59,11 @@ DIST_BIN := $(DIST_DIR)/slp$(EXE)
 # It is built with the same GPU features and CPU baseline as slp and shipped
 # beside it, where slp looks for it.
 SPEECH_DIR := speech
-SPEECH_TARGET_DIR := $(or $(CARGO_TARGET_DIR),$(SPEECH_DIR)/target)
+# Where it is built can be moved (SPEECH_TARGET_DIR=...): on Windows the
+# whisper.cpp build nests deep enough under speech/target that MSBuild's file
+# tracker runs past the 260-character path limit (FTK1011), so CI builds it in
+# a short directory.
+SPEECH_TARGET_DIR ?= $(or $(CARGO_TARGET_DIR),$(SPEECH_DIR)/target)
 SPEECH_BIN := $(SPEECH_TARGET_DIR)/release/slp-speech$(EXE)
 
 # GPU backends for llama.cpp (cargo features forwarded to llama-cpp-2):
@@ -105,7 +109,7 @@ CARGO_ENV = $(GGML_ENV) CMAKE_BUILD_PARALLEL_LEVEL=$(JOBS)
 CARGO_FEATURE_ARGS = $(if $(strip $(CARGO_FEATURES)),--features "$(CARGO_FEATURES)")
 CARGO_BUILD = $(CARGO_ENV) $(CARGO) build --release $(CARGO_FEATURE_ARGS)
 CARGO_RUN = SLP_SPEECH_BIN=$(abspath $(SPEECH_BIN)) $(CARGO_ENV) $(CARGO) run --release $(CARGO_FEATURE_ARGS) --bin slp --
-SPEECH_BUILD = $(CARGO_ENV) $(CARGO) build --release $(CARGO_FEATURE_ARGS) --locked --manifest-path $(SPEECH_DIR)/Cargo.toml
+SPEECH_BUILD = $(CARGO_ENV) $(CARGO) build --release $(CARGO_FEATURE_ARGS) --locked --manifest-path $(SPEECH_DIR)/Cargo.toml --target-dir $(SPEECH_TARGET_DIR)
 
 # --- runtime libraries bundled next to slp -------------------------------------
 # llama.cpp is linked statically, so the binary is self-contained except for

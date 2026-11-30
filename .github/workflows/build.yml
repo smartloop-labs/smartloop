@@ -301,7 +301,12 @@ jobs:
       # vulkan-shaders-gen ExternalProject: its install step runs before its
       # configure step has written cmake_install.cmake. Configure and build
       # still complete, so a second pass over the same build directory passes.
+      # slp-speech is built in a short directory: under speech/target the
+      # deepest path of whisper.cpp's Vulkan shader build is 266 characters,
+      # past MSBuild's 260 limit, and its compiler check fails with FTK1011.
       - name: Build slp binary
+        env:
+          SPEECH_TARGET_DIR: D:/a/sp
         run: |
           make build-binary || {
             echo "::warning::First build pass failed; retrying over the same build directory"
