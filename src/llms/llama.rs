@@ -54,6 +54,8 @@ use parking_lot::{Mutex, MutexGuard, ReentrantMutex, RwLock};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
+use crate::llms::kv_profile::{ContextShape, KvProfile};
+
 /// A llama.cpp token id.
 pub type LlamaToken = i32;
 
@@ -414,6 +416,29 @@ pub fn llama_supports_gpu_offload() -> bool {
 /// buffer scales with it.
 pub const MAX_N_UBATCH: usize = 512;
 
+/// Log the memory the KV profile estimates for a new context. When
+/// llama.cpp's logs are on, its own per-device breakdown follows, to
+/// compare against.
+fn log_context_memory(params: &LlamaParams, ctx: &LlamaContext<'_>, n_ubatch: usize) {
+    let n_ctx = ctx.n_ctx();
+    match KvProfile::cached(&params.model_path) {
+        Some(profile) => {
+            let shape = ContextShape::single(n_ubatch as u32, params.flash_attn);
+            tracing::info!(
+                target: "smartloop.llms.llama",
+                "[kv] {} n_ctx={n_ctx} flash_attn={}: estimated {}",
+                profile.arch,
+                params.flash_attn,
+                profile.estimate(u64::from(n_ctx), shape)
+            );
+        }
+        None => tracing::info!(target: "smartloop.llms.llama", "[kv] n_ctx={n_ctx}: no KV profile for this model"),
+    }
+    if params.verbose {
+        ctx.print_memory_breakdown();
+    }
+}
+
 /// `LLAMA_DEFAULT_SEED`.
 const LLAMA_DEFAULT_SEED: u32 = 0xFFFF_FFFF;
 
@@ -587,6 +612,7 @@ impl Llama {
         }
 
         let n_ctx = ctx.n_ctx() as usize;
+        log_context_memory(&params, &ctx, n_ubatch);
         let metadata = read_model_metadata(&model);
 
         let state = LlamaState::new(chat_handler, params.chat_format.clone());
