@@ -54,6 +54,7 @@ mod test_indexer_is_project_work;
 mod test_indexer_drops_duplicate_copies;
 mod test_indexer_resumes_unfinished;
 mod test_large_n_ctx_cap_default;
+mod test_gpu_context_from_vram;
 mod test_indexer_waits_for_quiet;
 mod test_home_isolation;
 mod test_inflight;

@@ -2503,17 +2503,21 @@ impl ModelService {
         None
     }
 
-    /// Return `(free_gb, total_gb)` for the active accelerator, or `None`
-    /// (only Apple Silicon unified memory reports a fit budget).
-    ///
-    /// VRAM is not probed: for a discrete GPU the Vulkan backend manages
-    /// device memory, so llama.cpp handles offload/fit there.
+    /// Return `(free_gb, total_gb)` for the active accelerator: Apple
+    /// Silicon's unified memory, or a discrete GPU's VRAM as llama.cpp's CUDA
+    /// or Vulkan backend reports it; `None` on CPU, or when it isn't reported.
     pub fn device_free_total_gb(&self) -> Option<(f64, f64)> {
         if let Some(hook) = self.hooks().device_free_total_gb {
             return hook();
         }
         if crate::utils::device_utils::is_mps() {
             return Some(crate::utils::device_utils::available_memory_gb());
+        }
+        // A CUDA or Vulkan GPU's VRAM, as llama.cpp reports it: without it a
+        // large model's window stayed at the cap's floor however much VRAM
+        // was free.
+        if crate::llms::llama::llama_supports_gpu_offload() {
+            return crate::llms::llm_factory::gpu_memory_gb();
         }
         None
     }
