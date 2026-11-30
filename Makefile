@@ -1,4 +1,4 @@
-.PHONY: help install build build-speech run run-debug run-timing timing-summary run-single run-debug-single run-local test test-unit test-api test-cov build-binary check-apple-symbols sign notarize archive archive-zip clean clean-server clean-actions
+.PHONY: help install build build-speech fetch-speech run run-debug run-timing timing-summary run-single run-debug-single run-local test test-unit test-api test-cov build-binary check-apple-symbols sign notarize archive archive-zip clean clean-server clean-actions
 
 UNAME_S := $(shell uname -s)
 DIST_DIR := dist/slp
@@ -241,7 +241,7 @@ help:
 	@echo "  install         - Fetch all crate dependencies (cargo fetch)"
 	@echo "  build           - Release build of slp with GPU support (features: $(CARGO_FEATURES))"
 	@echo "  run             - Start the agent (one process per project) with INFO logging"
-	@echo "  run-debug       - Same, with LOG_LEVEL=DEBUG (verbose orchestrator/DAG/MCP logs)"
+	@echo "  run-debug       - Same, with LOG_LEVEL=DEBUG (verbose orchestrator/DAG/MCP logs); slp-speech from a release"
 	@echo "  run-timing      - Same as run, timing each chat turn into $(TIMING_LOG)"
 	@echo "  timing-summary  - Tabulate the timing log per turn; REQ=<id> lists one request"
 	@echo "  run-single      - Start with one shared process for every project"
@@ -249,6 +249,7 @@ help:
 	@echo "  run-local       - Start the agent against the local API (http://localhost:8888)"
 	@echo "  test            - Check slp --help, then run the full test suite (cargo test)"
 	@echo "  build-speech    - Release build of slp-speech, the speech-to-text program slp starts"
+	@echo "  fetch-speech    - Download slp-speech from release SPEECH_RELEASE on dl.smartloop.ai (default: install.sh's)"
 	@echo "  clean           - Remove cargo build output, dist/ and archives"
 	@echo ""
 	@echo "  Testing:"
@@ -282,8 +283,46 @@ build-speech:
 run: build-speech
 	$(CARGO_RUN) agent start
 
-run-debug: build-speech
-	LOG_LEVEL=DEBUG SLP_SPEECH_BIN=$(abspath $(SPEECH_BIN)) $(CARGO_ENV) $(CARGO) run --profile dev-run $(CARGO_FEATURE_ARGS) --bin slp -- agent start
+# run-debug takes slp-speech from a published release on dl.smartloop.ai
+# rather than building it (whisper.cpp is a long build, and speech is rarely
+# what's being debugged): the release install.sh installs, or SPEECH_RELEASE=x.y.z,
+# downloaded once, its checksum checked, and kept under $(SPEECH_CACHE).
+# Only slp-speech and the libraries beside it are taken from the archive.
+# On Windows, whose archive is a zip, it's built as before.
+SPEECH_RELEASE ?= $(shell sed -n 's/^VERSION="\(.*\)"$$/\1/p' install.sh)
+SPEECH_CACHE := $(or $(SLP_HOME),$(HOME)/.smartloop)/cache/slp-speech/$(SPEECH_RELEASE)
+FETCHED_SPEECH_BIN := $(SPEECH_CACHE)/slp/slp-speech$(EXE)
+SPEECH_RELEASE_URL := https://dl.smartloop.ai/slp/$(SPEECH_RELEASE)
+
+ifeq ($(PLATFORM),windows)
+DEBUG_SPEECH := build-speech
+DEBUG_SPEECH_BIN := $(SPEECH_BIN)
+else
+DEBUG_SPEECH := fetch-speech
+DEBUG_SPEECH_BIN := $(FETCHED_SPEECH_BIN)
+endif
+
+fetch-speech: $(FETCHED_SPEECH_BIN)
+
+$(FETCHED_SPEECH_BIN):
+	@test -n "$(SPEECH_RELEASE)" || { echo "ERROR: no release version (set SPEECH_RELEASE=x.y.z)"; exit 1; }
+	@echo "=== Fetching slp-speech $(SPEECH_RELEASE) from $(SPEECH_RELEASE_URL) ==="
+	@mkdir -p $(SPEECH_CACHE)
+	@set -e; cd $(SPEECH_CACHE); \
+		curl -fL --progress-bar -o $(ARCHIVE_NAME).part $(SPEECH_RELEASE_URL)/$(ARCHIVE_NAME); \
+		want=$$(curl -fsSL $(SPEECH_RELEASE_URL)/checksums-sha256.txt | awk '$$2 == "$(ARCHIVE_NAME)" {print $$1}'); \
+		got=$$( (sha256sum $(ARCHIVE_NAME).part 2>/dev/null || shasum -a 256 $(ARCHIVE_NAME).part) | awk '{print $$1}'); \
+		if [ -z "$$want" ] || [ "$$want" != "$$got" ]; then \
+			rm -f $(ARCHIVE_NAME).part; echo "ERROR: checksum mismatch for $(ARCHIVE_NAME) ($$got, expected $${want:-none listed})"; exit 1; \
+		fi; \
+		members=$$(tar -tzf $(ARCHIVE_NAME).part | grep -E '^slp/(slp-speech$(EXE)$$|lib/.)'); \
+		tar -xzf $(ARCHIVE_NAME).part $$members; \
+		rm -f $(ARCHIVE_NAME).part
+	@test -x $(FETCHED_SPEECH_BIN) || { echo "ERROR: slp-speech is not in the $(SPEECH_RELEASE) archive"; exit 1; }
+	@echo "=== slp-speech $(SPEECH_RELEASE): $(FETCHED_SPEECH_BIN) ==="
+
+run-debug: $(DEBUG_SPEECH)
+	LOG_LEVEL=DEBUG SLP_SPEECH_BIN=$(abspath $(DEBUG_SPEECH_BIN)) $(CARGO_ENV) $(CARGO) run --profile dev-run $(CARGO_FEATURE_ARGS) --bin slp -- agent start
 
 # Timing goes to one JSONL file shared by the supervisor, model host and
 # project agents; see "Request timing" in the README.
