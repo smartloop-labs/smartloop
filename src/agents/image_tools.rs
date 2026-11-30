@@ -263,6 +263,82 @@ pub fn run(arguments: &str, dir: &Path, port: u16) -> String {
     }
 }
 
+/// Where every image is served from, whatever the port.
+const IMAGES_PATH: &str = "/v1/images/";
+
+/// The markdown a call's `result` told the model to show its image with, when
+/// the call made one.
+pub fn shown_with(result: &str) -> Option<&str> {
+    let start = result.find("![")?;
+    let end = start + result[start..].find(')')? + 1;
+    let markdown = &result[start..end];
+    (!markdown.contains('\n') && named_in(markdown).is_some_and(is_image_name)).then_some(markdown)
+}
+
+/// The image a piece of `markdown` (or an address) names.
+fn named_in(markdown: &str) -> Option<&str> {
+    let at = markdown.find(IMAGES_PATH)? + IMAGES_PATH.len();
+    let name = &markdown[at..];
+    Some(&name[..name.find(|c: char| !is_name_char(c)).unwrap_or(name.len())])
+}
+
+fn is_name_char(c: char) -> bool {
+    c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.')
+}
+
+/// `text` with each image address in it that names no image put right.
+///
+/// The model is handed an address with a random 36-character name in it and
+/// asked to copy it into its answer, and a small one gets a character wrong
+/// now and then (`…-01713fa4ddb0` came back as `…-0171-0fa4ddb0`): the answer
+/// then shows a broken image though the image is there.  So an address under
+/// `/v1/images/` whose name isn't a file in `dir` is taken to mean the image
+/// of `made` (what this turn's calls were told to show, see [`shown_with`])
+/// it is most like, and is written as that one's.  One that names a real
+/// image is left alone, as is everything with nothing made this turn.
+pub fn mended(text: &str, made: &[String], dir: &Path) -> String {
+    let made: Vec<&str> = made.iter().filter_map(|markdown| named_in(markdown)).collect();
+    if made.is_empty() || !text.contains(IMAGES_PATH) {
+        return text.to_string();
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut at = 0;
+    while let Some(found) = text[at..].find(IMAGES_PATH) {
+        let start = at + found + IMAGES_PATH.len();
+        let run = &text[start..];
+        let run = &run[..run.find(|c: char| !is_name_char(c)).unwrap_or(run.len())];
+        // A full stop after the address is the sentence's.
+        let name = run.trim_end_matches('.');
+        out.push_str(&text[at..start]);
+        at = start + name.len();
+        // A name still being written has no `.svg` yet: it is left for when
+        // it is whole.
+        let wrong = name.ends_with(".svg") && !(is_image_name(name) && dir.join(name).is_file());
+        match wrong.then(|| most_like(name, &made)).flatten() {
+            Some(right) => out.push_str(right),
+            None => out.push_str(name),
+        }
+    }
+    out.push_str(&text[at..]);
+    out
+}
+
+/// The one of `names` that `name` is a miscopy of: the one it shares the most
+/// of its start and end with, the latest made when two are as close.
+fn most_like<'a>(name: &str, names: &[&'a str]) -> Option<&'a str> {
+    let shared = |other: &str| {
+        let start = name.bytes().zip(other.bytes()).take_while(|(a, b)| a == b).count();
+        let end = name.bytes().rev().zip(other.bytes().rev()).take_while(|(a, b)| a == b).count();
+        start + end
+    };
+    names.iter().copied().max_by_key(|other| shared(other))
+}
+
+/// Whether `text` shows an image the framework serves.
+pub fn shows_an_image(text: &str) -> bool {
+    text.contains(IMAGES_PATH)
+}
+
 /// The pictures a model wrote into its answer (`<svg>…</svg>`, in a code
 /// fence or bare) instead of calling the tool, which a small one does however
 /// it is told: each `(start, end)` in `text`, its fence included.  One that
@@ -497,6 +573,46 @@ mod tests {
         let before = std::fs::read_dir(dir.path()).unwrap().count();
         assert!(run(r#"{"svg": "not svg"}"#, dir.path(), 38540).contains("isn't complete SVG"));
         assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), before);
+    }
+
+    #[test]
+    fn a_miscopied_address_is_put_right() {
+        let dir = tempfile::tempdir().unwrap();
+        let made: Vec<String> = ["A pencil", "A pen"]
+            .iter()
+            .map(|title| {
+                let result = run(&json!({"svg": CIRCLE, "title": title}).to_string(), dir.path(), 7);
+                shown_with(&result).expect(&result).to_string()
+            })
+            .collect();
+        let name = |markdown: &str| named_in(markdown).unwrap().to_string();
+        let (pencil, pen) = (name(&made[0]), name(&made[1]));
+        assert!(made[0].starts_with("![A pencil](http://127.0.0.1:7/v1/images/") && is_image_name(&pencil), "{made:?}");
+        let fix = |text: &str| mended(text, &made, dir.path());
+
+        // As Qwen3.5 4B copied one: a hyphen where a character was.
+        let wrong = format!("{}-{}", &pencil[..28], &pencil[29..]);
+        assert_ne!(wrong, pencil);
+        let answer = format!("![Image](http://127.0.0.1:7/v1/images/{wrong})\n\nHere is a pencil.");
+        assert_eq!(fix(&answer), answer.replace(&wrong, &pencil));
+        // The one it is most like, of the two made.
+        let wrong = format!("{}zz{}", &pen[..30], &pen[32..]);
+        assert_eq!(fix(&format!("See http://127.0.0.1:7/v1/images/{wrong}.")), format!("See http://127.0.0.1:7/v1/images/{pen}."));
+
+        // What names an image is left as it is: one made this turn, and one
+        // kept from an earlier turn.
+        let earlier = save(dir.path(), CIRCLE).unwrap();
+        for text in [made[0].clone(), format!("![Before](http://127.0.0.1:7/v1/images/{earlier}) and {}", made[1])] {
+            assert_eq!(fix(&text), text);
+        }
+        // A name not whole yet waits, and with nothing made nothing is touched.
+        let partial = format!("![Image](http://127.0.0.1:7/v1/images/{}", &pencil[..20]);
+        assert_eq!(fix(&partial), partial);
+        assert_eq!(mended(&answer, &[], dir.path()), answer);
+
+        // A result that made no image names none.
+        assert_eq!(shown_with("The image couldn't be made: there is no `svg` given."), None);
+        assert!(shows_an_image(&made[0]) && !shows_an_image("Here is a pencil."));
     }
 
     #[test]

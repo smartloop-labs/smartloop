@@ -226,6 +226,12 @@ pub trait ChatService: Send + Sync {
     fn draw_written_images(&self, text: &str) -> String {
         text.to_string()
     }
+    /// `text`, a model's answer, with an image address it miscopied put
+    /// right: `made` is the markdown this turn's image calls were told to
+    /// show (see [`image_tools::mended`]).
+    fn mend_image_addresses(&self, text: &str, _made: &[String]) -> String {
+        text.to_string()
+    }
     /// Run the framework's tool `name` with the model's `arguments` (a JSON
     /// object, as text): what goes back to the model.  Blocking.  `said`
     /// hears each step as it happens.
@@ -453,6 +459,9 @@ impl ChatService for ModelService {
     }
     fn draw_written_images(&self, text: &str) -> String {
         image_tools::drawn(text, &image_tools::images_dir(), image_port())
+    }
+    fn mend_image_addresses(&self, text: &str, made: &[String]) -> String {
+        image_tools::mended(text, made, &image_tools::images_dir())
     }
     fn connection_tools(&self) -> Vec<Value> {
         let reserved: Vec<String> = self.framework_tools().iter().map(|t| web_tools::tool_name(t).to_string()).collect();
@@ -3661,6 +3670,10 @@ fn stream_chunks_inner(
                 // What the framework's tools found this turn (the documents a
                 // search returned): checked against the answer with the rest.
                 let mut tool_citations: Vec<CitationDict> = Vec::new();
+                // The markdown each image made this turn is shown with, as
+                // the tool gave it to the model: what the answer is checked
+                // against, since a small model miscopies an address.
+                let mut made_images: Vec<String> = Vec::new();
                 // A tool's result is cut to a share of the model's window, and
                 // older ones are stubbed as the rounds go on: three pages a
                 // search would otherwise fill a small window in a few rounds.
@@ -3763,6 +3776,13 @@ fn stream_chunks_inner(
                                     timing::mark("first_token");
                                 }
                                 reply.push_str(&text);
+                                // An image's address the model miscopied
+                                // is put right before it is shown.
+                                if !made_images.is_empty() && image_tools::shows_an_image(&reply[shown..]) {
+                                    let mended = svc.mend_image_addresses(&reply[shown..], &made_images);
+                                    reply.truncate(shown);
+                                    reply.push_str(&mended);
+                                }
                                 // Up to any tool-call markup, which never shows.
                                 let mut safe = streamable_end(&reply);
                                 // And up to a picture written into the
@@ -3872,6 +3892,16 @@ fn stream_chunks_inner(
                             );
                             yield chunk_frame(&stream_model, DeltaContent::default(), Some("tool_calls"));
                             break;
+                        }
+                        // An image was made and the answer shows none: it
+                        // is shown, rather than made and never seen.
+                        if !stopped
+                            && let Some(markdown) = made_images.last().filter(|_| !image_tools::shows_an_image(&said))
+                        {
+                            let image = format!("{}{markdown}", if said.is_empty() { "" } else { "\n\n" });
+                            said.push_str(&image);
+                            sent.push_str(&image);
+                            yield chunk_frame(&stream_model, content_delta(image), None);
                         }
                         // Lookups ran and nothing was written: say so, rather
                         // than hand the client an empty answer.
@@ -3990,6 +4020,11 @@ fn stream_chunks_inner(
                             }
                         };
                         drop(tools_timer);
+                        if image_tools::is_image_tool(&name)
+                            && let Some(markdown) = image_tools::shown_with(&result)
+                        {
+                            made_images.push(markdown.to_string());
+                        }
                         tool_rounds.push(json!({"role": "tool", "tool_call_id": id, "name": name, "content": result}));
                     }
                     for call in &stray {
