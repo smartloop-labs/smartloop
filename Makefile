@@ -1,4 +1,4 @@
-.PHONY: help install build run run-debug run-timing timing-summary run-single run-debug-single run-local test test-unit test-api test-cov build-binary check-apple-symbols sign notarize archive archive-zip clean clean-server clean-actions
+.PHONY: help install build build-speech run run-debug run-timing timing-summary run-single run-debug-single run-local test test-unit test-api test-cov build-binary check-apple-symbols sign notarize archive archive-zip clean clean-server clean-actions
 
 UNAME_S := $(shell uname -s)
 DIST_DIR := dist/slp
@@ -50,6 +50,14 @@ TARGET_DIR := $(or $(CARGO_TARGET_DIR),target)
 RELEASE_BIN := $(TARGET_DIR)/release/slp$(EXE)
 DIST_BIN := $(DIST_DIR)/slp$(EXE)
 
+# Speech to text is a second program, slp-speech, built from its own crate in
+# speech/ (whisper.cpp and llama.cpp can't share a binary: each brings ggml).
+# It is built with the same GPU features and CPU baseline as slp and shipped
+# beside it, where slp looks for it.
+SPEECH_DIR := speech
+SPEECH_TARGET_DIR := $(or $(CARGO_TARGET_DIR),$(SPEECH_DIR)/target)
+SPEECH_BIN := $(SPEECH_TARGET_DIR)/release/slp-speech$(EXE)
+
 # GPU backends for llama.cpp (cargo features forwarded to llama-cpp-2):
 # Metal on macOS, Vulkan on Linux (amd64/arm64) and Windows.  Vulkan builds
 # need the Vulkan SDK (headers, loader, glslc) at build time.  Override with
@@ -92,7 +100,8 @@ JOBS := $(shell nproc 2>/dev/null || sysctl -n hw.logicalcpu 2>/dev/null || echo
 CARGO_ENV = $(GGML_ENV) CMAKE_BUILD_PARALLEL_LEVEL=$(JOBS)
 CARGO_FEATURE_ARGS = $(if $(strip $(CARGO_FEATURES)),--features "$(CARGO_FEATURES)")
 CARGO_BUILD = $(CARGO_ENV) $(CARGO) build --release $(CARGO_FEATURE_ARGS)
-CARGO_RUN = $(CARGO_ENV) $(CARGO) run --release $(CARGO_FEATURE_ARGS) --bin slp --
+CARGO_RUN = SLP_SPEECH_BIN=$(abspath $(SPEECH_BIN)) $(CARGO_ENV) $(CARGO) run --release $(CARGO_FEATURE_ARGS) --bin slp --
+SPEECH_BUILD = $(CARGO_ENV) $(CARGO) build --release $(CARGO_FEATURE_ARGS) --locked --manifest-path $(SPEECH_DIR)/Cargo.toml
 
 # --- runtime libraries bundled next to slp -------------------------------------
 # llama.cpp is linked statically, so the binary is self-contained except for
@@ -203,6 +212,7 @@ help:
 	@echo "  run-debug-single - run-single with LOG_LEVEL=DEBUG"
 	@echo "  run-local       - Start the agent against the local API (http://localhost:8888)"
 	@echo "  test            - Check slp --help, then run the full test suite (cargo test)"
+	@echo "  build-speech    - Release build of slp-speech, the speech-to-text program slp starts"
 	@echo "  clean           - Remove cargo build output, dist/ and archives"
 	@echo ""
 	@echo "  Testing:"
@@ -224,16 +234,20 @@ install:
 	@echo "=== Fetching crate dependencies ==="
 	$(CARGO) fetch --locked
 
-build:
+build: build-speech
 	@echo "=== Building slp v$(SLP_VERSION) (features: $(or $(CARGO_FEATURES),none)) ==="
 	$(CARGO_BUILD)
 	@echo "=== Build complete: $(RELEASE_BIN) ==="
 
-run:
+build-speech:
+	@echo "=== Building slp-speech (features: $(or $(CARGO_FEATURES),none)) ==="
+	$(SPEECH_BUILD)
+
+run: build-speech
 	$(CARGO_RUN) agent start
 
-run-debug:
-	LOG_LEVEL=DEBUG $(CARGO_ENV) $(CARGO) run --profile dev-run $(CARGO_FEATURE_ARGS) --bin slp -- agent start
+run-debug: build-speech
+	LOG_LEVEL=DEBUG SLP_SPEECH_BIN=$(abspath $(SPEECH_BIN)) $(CARGO_ENV) $(CARGO) run --profile dev-run $(CARGO_FEATURE_ARGS) --bin slp -- agent start
 
 # Timing goes to one JSONL file shared by the supervisor, model host and
 # project agents; see "Request timing" in the README.
@@ -282,6 +296,8 @@ build-binary:
 	@rm -rf $(DIST_DIR)
 	@mkdir -p $(DIST_DIR)
 	cp $(RELEASE_BIN) $(DIST_BIN)
+	$(SPEECH_BUILD)
+	cp $(SPEECH_BIN) $(DIST_DIR)/slp-speech$(EXE)
 ifeq ($(PLATFORM),linux)
 	$(BUNDLE_LINUX)
 else ifeq ($(PLATFORM),darwin)
@@ -292,6 +308,7 @@ endif
 	$(BUNDLE_EMBEDDINGS)
 	@echo "Verifying binary..."
 	@$(DIST_BIN) --version || (echo "ERROR: slp binary verification failed" && exit 1)
+	@test -x $(DIST_DIR)/slp-speech$(EXE) || (echo "ERROR: slp-speech was not bundled" && exit 1)
 	@echo "Binary verified successfully."
 
 # Guard against the App Store "non-public or deprecated APIs" rejection that

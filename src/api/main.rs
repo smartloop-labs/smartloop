@@ -769,6 +769,7 @@ pub fn app() -> Router {
         .merge(routers::cloud_usage_router())
         .merge(routers::storage_router())
         .merge(routers::downloads_router())
+        .merge(routers::audio_router())
         .merge(crate::api::openapi::router())
         .route("/health", get(health_check))
         .route("/agents", get(agents))

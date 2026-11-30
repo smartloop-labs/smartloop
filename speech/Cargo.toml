@@ -1,0 +1,34 @@
+# Speech to text for the framework, as a program of its own.
+#
+# whisper.cpp and llama.cpp each carry a copy of ggml; linked into one binary
+# the two collide (duplicate symbols, then an assert inside ggml at run time).
+# So Whisper lives here, `slp` starts this beside itself when someone speaks,
+# and the two talk over a pipe.  Not a workspace member: it must never share a
+# link line with the main crate.
+[package]
+name = "slp-speech"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+description = "Speech to text for the smartloop framework"
+publish = false
+
+[[bin]]
+name = "slp-speech"
+path = "src/main.rs"
+
+[features]
+default = []
+# GPU backends for whisper.cpp, named as the main crate names llama.cpp's.
+metal = ["whisper-rs/metal"]
+vulkan = ["whisper-rs/vulkan"]
+cuda = ["whisper-rs/cuda"]
+
+[dependencies]
+whisper-rs = "0.16"
+
+[profile.release]
+lto = "thin"
+strip = true
+
+[workspace]
