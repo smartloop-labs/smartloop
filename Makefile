@@ -26,6 +26,10 @@ ARCHIVE_NAME := $(SERVER_PLATFORM)-$(SERVER_ARCH)-slp.tar.gz
 # Defaults mirror the app's slp_embedding_gguf_file / _base_url settings.
 EMBED_GGUF_FILE ?= $(or $(SLP_EMBEDDING_GGUF_FILE),bge-m3-Q4_K_M.gguf)
 EMBED_GGUF_BASE_URL ?= $(or $(SLP_EMBEDDING_GGUF_BASE_URL),https://dl.smartloop.ai/embeddings)
+# The speech (Whisper) model is kept the same way, under speech/.
+# Defaults mirror the app's slp_speech_model_file / _base_url settings.
+SPEECH_MODEL_FILE ?= $(or $(SLP_SPEECH_MODEL_FILE),ggml-base-q5_1.bin)
+SPEECH_MODEL_BASE_URL ?= $(or $(SLP_SPEECH_MODEL_BASE_URL),https://dl.smartloop.ai/speech)
 WIN_ARCHIVE_NAME := windows-amd64-slp.zip
 
 # Detect platform
@@ -197,6 +201,34 @@ define BUNDLE_EMBEDDINGS
 	fi
 endef
 
+# Bundle the speech model the same way, so voice input works offline from the
+# first word.  Placed at <install dir>/speech/<file>, where slp looks before it
+# downloads (local_model_path in src/speech.rs).  Same rules as the embedding
+# model: a local build carries on without it, a release build sets
+# REQUIRE_SPEECH_MODEL=1 and fails.
+SPEECH_CACHE_DIR ?= build/speech
+REQUIRE_SPEECH_MODEL ?=
+define BUNDLE_SPEECH_MODEL
+@mkdir -p $(SPEECH_CACHE_DIR) $(DIST_DIR)/speech
+@if [ ! -f "$(SPEECH_CACHE_DIR)/$(SPEECH_MODEL_FILE)" ]; then \
+		echo "Downloading speech model from $(SPEECH_MODEL_BASE_URL)/$(SPEECH_MODEL_FILE)"; \
+		curl -fsSL --retry 5 --retry-all-errors --retry-delay 5 "$(SPEECH_MODEL_BASE_URL)/$(SPEECH_MODEL_FILE)" -o "$(SPEECH_CACHE_DIR)/$(SPEECH_MODEL_FILE).part" \
+			&& mv "$(SPEECH_CACHE_DIR)/$(SPEECH_MODEL_FILE).part" "$(SPEECH_CACHE_DIR)/$(SPEECH_MODEL_FILE)" \
+			|| rm -f "$(SPEECH_CACHE_DIR)/$(SPEECH_MODEL_FILE).part"; \
+	fi
+@if [ -f "$(SPEECH_CACHE_DIR)/$(SPEECH_MODEL_FILE)" ]; then \
+		cp "$(SPEECH_CACHE_DIR)/$(SPEECH_MODEL_FILE)" $(DIST_DIR)/speech/ && \
+		echo "Bundled speech model $(SPEECH_MODEL_FILE)"; \
+	else \
+		rmdir $(DIST_DIR)/speech 2>/dev/null || true; \
+		if [ -n "$(REQUIRE_SPEECH_MODEL)" ]; then \
+			echo "ERROR: could not bundle speech model and REQUIRE_SPEECH_MODEL is set."; \
+			exit 1; \
+		fi; \
+		echo "WARNING: could not bundle speech model; the app will download it at first use."; \
+	fi
+endef
+
 
 help:
 	@echo "Available targets:"
@@ -306,6 +338,7 @@ else
 	$(BUNDLE_WINDOWS)
 endif
 	$(BUNDLE_EMBEDDINGS)
+	$(BUNDLE_SPEECH_MODEL)
 	@echo "Verifying binary..."
 	@$(DIST_BIN) --version || (echo "ERROR: slp binary verification failed" && exit 1)
 	@test -x $(DIST_DIR)/slp-speech$(EXE) || (echo "ERROR: slp-speech was not bundled" && exit 1)

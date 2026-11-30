@@ -41,7 +41,7 @@ All `gh` calls run as the **mehfuzh** account: prefix them with `GH_TOKEN=$(gh a
    - Watch it in the background: `gh run watch <id> --exit-status --interval 30`. It takes a while (macOS/Linux/Windows builds + publish).
    - On failure: `gh run view <id> --log-failed | tail -50`, report the failing job, and stop. Do not continue to the desktop release.
 
-5. **Verify every archive is downloadable and complete** — each must return 200 *and* be roughly the size of the previous release's (~430–450 MB; each bundles the `bge-m3` embedding model):
+5. **Verify every archive is downloadable and complete** — each must return 200 *and* be roughly the size of the previous release's (~430–450 MB; each bundles the `bge-m3` embedding model; from the release that adds voice input, also the ~60 MB Whisper speech model, which fails the build if it can't be fetched — `REQUIRE_SPEECH_MODEL=1`):
    ```
    for f in darwin-arm64-slp.tar.gz linux-amd64-slp.tar.gz linux-arm64-slp.tar.gz windows-amd64-slp.zip; do
      for v in <previous> <version>; do

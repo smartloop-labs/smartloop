@@ -27,6 +27,9 @@ env:
   # Every archive must carry the embedding model: Studio's installer refuses
   # one without it.  See BUNDLE_EMBEDDINGS in the Makefile.
   REQUIRE_EMBEDDINGS: "1"
+  # And the speech model, so voice input needs no download.  See
+  # BUNDLE_SPEECH_MODEL in the Makefile.
+  REQUIRE_SPEECH_MODEL: "1"
 
 jobs:
   # Runs on every PR and branch push as well as on releases. Builds without
