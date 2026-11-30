@@ -19,8 +19,8 @@ pub struct QwenParser;
 static BLOCK: Lazy<Regex> = Lazy::new(|| Regex::new(r"(?s)<tool_call>(.*?)(?:</tool_call>|$)").expect("valid regex"));
 static FUNCTION: Lazy<Regex> =
     Lazy::new(|| Regex::new(r"(?s)<function=([^>\s]+)>(.*?)(?:</function>|$)").expect("valid regex"));
-static PARAMETER: Lazy<Regex> =
-    Lazy::new(|| Regex::new(r"(?s)<parameter=([^>\s]+)>(.*?)</parameter>").expect("valid regex"));
+static PARAMETER_OPEN: Lazy<Regex> = Lazy::new(|| Regex::new(r"<parameter=([^>\s]+)>").expect("valid regex"));
+const PARAMETER_CLOSE: &str = "</parameter>";
 
 impl ToolCallParser for QwenParser {
     /// Each `<tool_call>` block (or, with none, the whole reply) as a JSON
@@ -57,14 +57,45 @@ fn function_calls(text: &str) -> Vec<NativeToolCall> {
                 return None;
             }
             let mut arguments = Map::new();
-            for p in PARAMETER.captures_iter(&f[2]) {
-                let raw = p[2].trim();
+            for (key, raw) in parameters(&f[2]) {
                 // A parameter's value is JSON when it parses as such (numbers,
                 // booleans, arrays, objects), otherwise the literal text.
                 let value = serde_json::from_str::<Value>(raw).unwrap_or_else(|_| Value::String(raw.to_string()));
-                arguments.insert(p[1].trim().to_string(), value);
+                arguments.insert(key.to_string(), value);
             }
             Some(NativeToolCall { id: None, name, arguments })
+        })
+        .collect()
+}
+
+/// The `<parameter=key>value</parameter>` pairs in a function's `body`.
+///
+/// A small model leaves a parameter open now and then, most often a long one
+/// (`<parameter=svg>…</svg>\n<parameter=title>…`).  Read by its closing tag
+/// alone, the open one runs on to the next `</parameter>` and takes the
+/// parameter after it as part of its own value.  So a parameter also ends
+/// where the next one begins: at a `<parameter=…>` that starts a line or
+/// follows a `</parameter>`, which is where the model puts them.  One written
+/// in the middle of a line is part of the value it sits in.
+fn parameters(body: &str) -> Vec<(&str, &str)> {
+    let begins = |at: usize| {
+        let before = &body[..at];
+        let line = &before[before.rfind('\n').map_or(0, |n| n + 1)..];
+        line.trim().is_empty() || before.trim_end().ends_with(PARAMETER_CLOSE)
+    };
+    let opens: Vec<_> = PARAMETER_OPEN
+        .captures_iter(body)
+        .filter(|open| begins(open.get(0).expect("the match").start()))
+        .collect();
+    opens
+        .iter()
+        .enumerate()
+        .map(|(i, open)| {
+            let whole = open.get(0).expect("the match");
+            let until = opens.get(i + 1).map_or(body.len(), |next| next.get(0).expect("the match").start());
+            let value = &body[whole.end()..until];
+            let value = value.rfind(PARAMETER_CLOSE).map_or(value, |close| &value[..close]);
+            (open.get(1).expect("the name").as_str().trim(), value.trim())
         })
         .collect()
 }
