@@ -25,6 +25,7 @@ use std::time::Instant;
 
 use super::*;
 use crate::config::app_settings::AppSettings;
+use crate::llms::kv_profile::{ContextShape, KvProfile};
 
 /// Most sequences a batch ever runs, whatever memory allows.
 pub const MAX_BATCH_SLOTS: usize = 16;
@@ -37,8 +38,6 @@ const BENCH_PREFILL: usize = 32;
 const BENCH_STEPS: usize = 3;
 /// Context per benchmark sequence: the prefill plus every timed step.
 const BENCH_SLOT_CTX: usize = 256;
-/// Headroom on the KV estimate for the compute buffers that grow with it.
-const KV_OVERHEAD: f64 = 1.1;
 /// Slots on a device whose free memory cannot be read (discrete GPU VRAM).
 const UNKNOWN_DEVICE_SLOTS: usize = 2;
 
@@ -169,33 +168,33 @@ impl Llama {
         slots
     }
 
-    /// KV-cache bytes one token costs (f16 keys and values, every layer).
-    fn kv_bytes_per_token(&self) -> f64 {
-        let n_layer = self.model.n_layer() as f64;
-        let n_head = self.model.n_head().max(1) as f64;
-        let n_head_kv = self.model.n_head_kv().max(1) as f64;
-        let arch = self.metadata.get("general.architecture").cloned().unwrap_or_default();
-        let dim = |key: &str| self.metadata.get(&format!("{arch}.attention.{key}")).and_then(|v| v.parse::<f64>().ok());
-        let fallback = self.model.n_embd() as f64 / n_head;
-        let k = dim("key_length").unwrap_or(fallback);
-        let v = dim("value_length").unwrap_or(fallback);
-        n_layer * n_head_kv * (k + v) * 2.0
-    }
-
     /// Sequences of `slot_ctx` tokens that fit in available memory after
-    /// `reserve_gb`.  Available counts what macOS would reclaim from caches
-    /// (its free pages alone read 1–2GB on a busy 24GB machine), so the
-    /// reserve is what keeps a batch off the edge where processes get killed.
+    /// `reserve_gb`, at what the model's KV profile says a batch context of
+    /// that many sequences costs.  Available counts what macOS would reclaim
+    /// from caches (its free pages alone read 1–2GB on a busy 24GB machine),
+    /// so the reserve is what keeps a batch off the edge where processes get
+    /// killed.
     fn slots_by_memory(&self, slot_ctx: usize, reserve_gb: f64) -> usize {
         if !crate::utils::device_utils::is_mps() {
             return UNKNOWN_DEVICE_SLOTS;
         }
-        let (free_gb, _) = crate::utils::device_utils::available_memory_gb();
-        let slot_gb = self.kv_bytes_per_token() * slot_ctx as f64 * KV_OVERHEAD / 1024f64.powi(3);
-        if slot_gb <= 0.0 {
+        let Some(profile) = KvProfile::cached(&self.params.model_path) else {
             return 1;
-        }
-        (((free_gb - reserve_gb) / slot_gb).floor().max(1.0)) as usize
+        };
+        let (free_gb, _) = crate::utils::device_utils::available_memory_gb();
+        let budget = ((free_gb - reserve_gb).max(0.0) * 1024f64.powi(3)) as u64;
+        let fits = |slots: usize| {
+            profile.estimate((slots * slot_ctx) as u64, self.batch_shape(slots)).total() <= budget
+        };
+        (2..=MAX_BATCH_SLOTS).take_while(|n| fits(*n)).last().unwrap_or(1)
+    }
+
+    /// The context shape [`Self::batch_context`] creates for `slots`
+    /// sequences.  Flash attention is left at llama.cpp's auto, which it
+    /// resolves itself, so it is costed as off.
+    fn batch_shape(&self, slots: usize) -> ContextShape {
+        let n_ubatch = self.n_batch.max(slots).min(MAX_N_UBATCH);
+        ContextShape { n_seq: slots as u32, n_ubatch: n_ubatch as u32, flash_attn: false, checkpoints: 0 }
     }
 
     /// The largest slot count (1, 2, 4, ... up to `max`) whose step
