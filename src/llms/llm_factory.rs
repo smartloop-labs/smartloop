@@ -7,8 +7,7 @@
 //! the hidden subcommand [`PROBE_SUBCOMMAND`] and the JSON-encoded
 //! [`LlamaParams`]; `main.rs` dispatches it to [`LlmFactory::run_probe`].
 
-use std::fs::File;
-use std::io::{BufReader, Read, Seek, SeekFrom};
+use std::io::Read;
 use std::process::{Command, Stdio};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -20,6 +19,7 @@ use serde_json::Value;
 use crate::config::app_settings::AppSettings;
 use crate::model::spec::MODEL_SPECS;
 use crate::llms::llama::{self, ChatHandler, ChatHandlerRequest, Llama, LlamaModel, LlamaParams};
+use crate::llms::gguf_header::GgufHeader;
 use crate::llms::llama_cpp::LlamaCpp;
 use crate::types::ModelCapability;
 use crate::utils::device_utils::get_device_config;
@@ -160,92 +160,6 @@ fn run_probe_process(config_json: &str) -> std::io::Result<Option<(ProbeExit, St
         }
     }
     Ok(Some((ProbeExit::Code(status.code().unwrap_or(1)), stderr_text)))
-}
-
-/// Read one string-valued key from a GGUF file's metadata header without
-/// loading the model (`gguf.GGUFReader(path).fields[key]`).
-pub fn read_gguf_string_field(path: &str, wanted: &str) -> Option<String> {
-    let file = File::open(path).ok()?;
-    let mut reader = BufReader::new(file);
-
-    fn read_u32(r: &mut impl Read) -> Option<u32> {
-        let mut b = [0u8; 4];
-        r.read_exact(&mut b).ok()?;
-        Some(u32::from_le_bytes(b))
-    }
-    fn read_u64(r: &mut impl Read) -> Option<u64> {
-        let mut b = [0u8; 8];
-        r.read_exact(&mut b).ok()?;
-        Some(u64::from_le_bytes(b))
-    }
-    fn read_string(r: &mut impl Read) -> Option<Vec<u8>> {
-        let len = read_u64(r)?;
-        // A metadata string longer than this is a corrupt header.
-        if len > (1 << 30) {
-            return None;
-        }
-        let mut buf = vec![0u8; len as usize];
-        r.read_exact(&mut buf).ok()?;
-        Some(buf)
-    }
-    /// Byte width of a fixed-size GGUF value type.
-    fn scalar_size(ty: u32) -> Option<i64> {
-        Some(match ty {
-            0 | 1 | 7 => 1, // u8, i8, bool
-            2 | 3 => 2,     // u16, i16
-            4..=6 => 4,     // u32, i32, f32
-            10..=12 => 8,   // u64, i64, f64
-            _ => return None,
-        })
-    }
-    fn skip_value<R: Read + Seek>(r: &mut R, ty: u32) -> Option<()> {
-        match ty {
-            8 => {
-                let len = read_u64(r)?;
-                r.seek(SeekFrom::Current(i64::try_from(len).ok()?)).ok()?;
-            }
-            9 => {
-                let item_ty = read_u32(r)?;
-                let count = read_u64(r)?;
-                if let Some(size) = scalar_size(item_ty) {
-                    let bytes = i64::try_from(count).ok()?.checked_mul(size)?;
-                    r.seek(SeekFrom::Current(bytes)).ok()?;
-                } else {
-                    for _ in 0..count {
-                        skip_value(r, item_ty)?;
-                    }
-                }
-            }
-            other => {
-                let size = scalar_size(other)?;
-                r.seek(SeekFrom::Current(size)).ok()?;
-            }
-        }
-        Some(())
-    }
-
-    let mut magic = [0u8; 4];
-    reader.read_exact(&mut magic).ok()?;
-    if &magic != b"GGUF" {
-        return None;
-    }
-    let version = read_u32(&mut reader)?;
-    if version < 2 {
-        // GGUF v1 used 32-bit counts; nothing we ship is that old.
-        return None;
-    }
-    let _tensor_count = read_u64(&mut reader)?;
-    let kv_count = read_u64(&mut reader)?;
-    for _ in 0..kv_count {
-        let key = read_string(&mut reader)?;
-        let ty = read_u32(&mut reader)?;
-        if key == wanted.as_bytes() && ty == 8 {
-            let value = read_string(&mut reader)?;
-            return Some(String::from_utf8_lossy(&value).into_owned());
-        }
-        skip_value(&mut reader, ty)?;
-    }
-    None
 }
 
 /// Keyword options of `LlmFactory.get_llama_cpp_instance`.
@@ -414,7 +328,7 @@ impl LlmFactory {
 
     /// A model GGUF's `general.architecture` (e.g. `qwen2vl`).
     pub fn read_gguf_arch(path: &str) -> Option<String> {
-        read_gguf_string_field(path, "general.architecture")
+        GgufHeader::read(path)?.arch().map(str::to_string)
     }
 
     /// Name of the supported vision handler for this model, or `None`.
@@ -906,38 +820,16 @@ impl LlmFactory {
 
 #[cfg(test)]
 mod tests {
-    use std::io::Write;
-
     use super::*;
-
-    fn gguf_string(out: &mut Vec<u8>, s: &str) {
-        out.extend((s.len() as u64).to_le_bytes());
-        out.extend(s.as_bytes());
-    }
+    use crate::llms::gguf_header::test_support::{header, temp_gguf, V};
 
     #[test]
     fn reads_architecture_from_a_gguf_header() {
-        let mut bytes = b"GGUF".to_vec();
-        bytes.extend(3u32.to_le_bytes());
-        bytes.extend(0u64.to_le_bytes()); // tensors
-        bytes.extend(3u64.to_le_bytes()); // kv pairs
-        // An array of strings to skip.
-        gguf_string(&mut bytes, "tokenizer.ggml.tokens");
-        bytes.extend(9u32.to_le_bytes());
-        bytes.extend(8u32.to_le_bytes());
-        bytes.extend(2u64.to_le_bytes());
-        gguf_string(&mut bytes, "a");
-        gguf_string(&mut bytes, "bc");
-        // A scalar to skip.
-        gguf_string(&mut bytes, "general.alignment");
-        bytes.extend(4u32.to_le_bytes());
-        bytes.extend(32u32.to_le_bytes());
-        gguf_string(&mut bytes, "general.architecture");
-        bytes.extend(8u32.to_le_bytes());
-        gguf_string(&mut bytes, "qwen2vl");
-
-        let mut file = tempfile::NamedTempFile::new().unwrap();
-        file.write_all(&bytes).unwrap();
+        let file = temp_gguf(&header(&[
+            ("tokenizer.ggml.tokens", V::Strs(&["a", "bc"])),
+            ("general.alignment", V::U32(32)),
+            ("general.architecture", V::Str("qwen2vl")),
+        ]));
         let path = file.path().to_str().unwrap();
         assert_eq!(LlmFactory::read_gguf_arch(path).as_deref(), Some("qwen2vl"));
         assert_eq!(LlmFactory::vision_handler_class_name(path).as_deref(), Some("Qwen25VLChatHandler"));
