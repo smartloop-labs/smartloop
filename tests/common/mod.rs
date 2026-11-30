@@ -2915,6 +2915,9 @@ pub mod api_chat {
         pub orchestrate_connections: Mutex<Vec<bool>>,
         /// The text of every `draw_written_images`.
         pub drawn: Mutex<Vec<String>>,
+        /// Set, the image tool makes this image: the folder it is kept in
+        /// and its name.  Unset, the tool answers like any other.
+        pub image_made: Mutex<Option<(std::path::PathBuf, String)>>,
     }
 
     impl Default for FakeChatService {
@@ -2949,6 +2952,7 @@ pub mod api_chat {
                 connection_tools: Mutex::new(Vec::new()),
                 orchestrate_connections: Mutex::new(Vec::new()),
                 drawn: Mutex::new(Vec::new()),
+                image_made: Mutex::new(None),
             }
         }
     }
@@ -3076,8 +3080,21 @@ pub mod api_chat {
                 _ => drawn,
             }
         }
+        fn mend_image_addresses(&self, text: &str, made: &[String]) -> String {
+            match &*self.image_made.lock() {
+                Some((dir, _)) => smartloop::agents::image_tools::mended(text, made, dir),
+                None => text.to_string(),
+            }
+        }
         fn run_framework_tool(&self, name: &str, arguments: &str, said: Box<dyn Fn(&str) + Send + Sync>) -> String {
+            use smartloop::agents::image_tools;
             self.framework_tool_calls.lock().push((name.to_string(), arguments.to_string()));
+            if image_tools::is_image_tool(name)
+                && let Some((dir, image)) = &*self.image_made.lock()
+            {
+                std::fs::write(dir.join(image), "<svg></svg>").unwrap();
+                return image_tools::created("A pencil", &image_tools::image_url(image, 1));
+            }
             said("Reading example.com");
             format!("result of {name}")
         }

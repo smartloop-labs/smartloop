@@ -625,6 +625,42 @@ async fn test_a_picture_written_into_the_answer_is_shown_as_the_image() {
     assert!(svc.drawn.lock().is_empty());
 }
 
+/// A small model miscopies the address of the image it made: the answer shows
+/// the image all the same, and is kept that way.
+#[tokio::test]
+#[serial]
+async fn test_an_image_address_the_model_miscopied_is_put_right() {
+    const IMAGE: &str = "4e1b6296-a49e-4a09-a863-01713fa4ddb0.svg";
+    // As Qwen3.5 4B wrote it.
+    const MISCOPIED: &str = "4e1b6296-a49e-4a09-a863-0171-0fa4ddb0.svg";
+    let call = "<tool_call>{\"name\": \"image_create\", \"arguments\": {\"svg\": \"<svg></svg>\"}}</tool_call>";
+    let shown = format!("![A pencil](http://127.0.0.1:1/v1/images/{IMAGE})");
+    let dir = tempfile::tempdir().unwrap();
+    let drawing = |answer: &str| {
+        let (svc, _) = rounds(&[call, answer]);
+        svc.framework_tools.lock().extend(image_tools::definitions());
+        *svc.image_made.lock() = Some((dir.path().to_path_buf(), IMAGE.to_string()));
+        svc
+    };
+
+    let svc = drawing(&format!("![Image](http://127.0.0.1:1/v1/images/{MISCOPIED})\n\nHere is a pencil."));
+    let events = run(plain_turn(), &svc).await;
+    let answer = format!("![Image](http://127.0.0.1:1/v1/images/{IMAGE})\n\nHere is a pencil.");
+    assert_eq!(text(&events), answer);
+    assert_eq!(svc.session_writes.lock()[1].2, answer);
+
+    // Copied right, it is left as written.
+    let svc = drawing(&format!("{shown}\n\nHere is a pencil."));
+    assert_eq!(text(&run(plain_turn(), &svc).await), format!("{shown}\n\nHere is a pencil."));
+
+    // Left out of the answer, it is shown after it.
+    let svc = drawing("Here is a pencil.");
+    let events = run(plain_turn(), &svc).await;
+    assert_eq!(text(&events), format!("Here is a pencil.\n\n{shown}"));
+    assert_eq!(svc.session_writes.lock()[1].2, format!("Here is a pencil.\n\n{shown}"));
+    assert_eq!(finish(&events).as_deref(), Some("stop"));
+}
+
 fn save_issue_tool() -> Value {
     json!({"type": "function", "function": {"name": "save_issue", "description": "save_issue in Linear",
         "parameters": {"type": "object", "properties": {"title": {"type": "string"}}, "required": ["title"]}}})
