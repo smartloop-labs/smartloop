@@ -62,6 +62,7 @@ mod test_invoice_pricing_e2e;
 mod test_judge_step;
 mod test_keyword_coverage_boost;
 mod test_llama_cpp_context_lock;
+mod test_llama_cpp_stream_failure;
 mod test_local_mcp_client_cleanup;
 mod test_local_mcp_client_resolution;
 mod test_logging_setup;

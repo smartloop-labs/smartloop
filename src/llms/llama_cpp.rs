@@ -519,6 +519,11 @@ struct LlamaCppStream<'a> {
     llm: &'a LlamaCpp,
     prompt: String,
     chunks: Option<ChatCompletionChunks<'a>>,
+    /// Why generation never started (llama.cpp rejected the request: a
+    /// prompt past the context window, say), sent as the stream's one chunk
+    /// in the `Error generating response: ...` form callers recognize.
+    /// Streamed as nothing, the failure reached the user as an empty reply.
+    failure: Option<String>,
     thinking: ThinkingFilter,
     chunk_count: usize,
     start_time: f64,
@@ -572,6 +577,10 @@ impl Iterator for LlamaCppStream<'_> {
     fn next(&mut self) -> Option<GenerationChunk> {
         if self.finished {
             return None;
+        }
+        if let Some(failure) = self.failure.take() {
+            self.finished = true;
+            return Some(GenerationChunk { text: failure });
         }
         loop {
             let chunk = match self.chunks.as_mut() {
@@ -727,17 +736,18 @@ impl BaseLLM for LlamaCpp {
                 }
                 self.model.create_chat_completion(request)
             };
-            let chunks = match chunks {
-                Ok(output) => Some(output.into_chunks()),
+            let (chunks, failure) = match chunks {
+                Ok(output) => (Some(output.into_chunks()), None),
                 Err(e) => {
                     tracing::error!(target: LOG_TARGET, "Generation failed: {e}");
-                    None
+                    (None, Some(format!("Error generating response: {e}")))
                 }
             };
             return Box::new(LlamaCppStream {
                 llm: self,
                 prompt: body,
                 chunks,
+                failure,
                 thinking: ThinkingFilter::new(),
                 chunk_count: 0,
                 start_time: time_now(),
@@ -769,11 +779,11 @@ impl BaseLLM for LlamaCpp {
                 ..ChatCompletionRequest::default()
             })
         };
-        let chunks = match chunks {
-            Ok(output) => Some(output.into_chunks()),
+        let (chunks, failure) = match chunks {
+            Ok(output) => (Some(output.into_chunks()), None),
             Err(e) => {
                 tracing::error!(target: LOG_TARGET, "Generation failed: {e}");
-                None
+                (None, Some(format!("Error generating response: {e}")))
             }
         };
 
@@ -781,6 +791,7 @@ impl BaseLLM for LlamaCpp {
             llm: self,
             prompt,
             chunks,
+            failure,
             // Reasoning is withheld from the stream rather than shown and then
             // retracted; the tags can split across chunks, so the filter is
             // stateful and spans the whole stream.
