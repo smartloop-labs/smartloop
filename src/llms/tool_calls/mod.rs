@@ -363,6 +363,27 @@ mod tests {
     }
 
     #[test]
+    fn a_parameter_left_open_ends_where_the_next_begins() {
+        // As Qwen3.5 4B wrote it: `svg` is never closed.
+        let text = "<tool_call>\n<function=image_create>\n<parameter=svg>\n<svg viewBox=\"0 0 4 3\"></svg>\n<parameter=title>\nPencil Drawing\n</parameter>\n</function>\n</tool_call>";
+        let calls = parse_tool_calls(text);
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].arguments["svg"], json!("<svg viewBox=\"0 0 4 3\"></svg>"));
+        assert_eq!(calls[0].arguments["title"], json!("Pencil Drawing"));
+        // The last one open, and the call itself cut short.
+        let calls = parse_tool_calls("<function=search>\n<parameter=query>\nroadmap\n</parameter>\n<parameter=limit>\n5\n");
+        assert_eq!(calls[0].arguments["query"], json!("roadmap"));
+        assert_eq!(calls[0].arguments["limit"], json!(5));
+        // One written mid-line is part of the value, and a call on one line reads.
+        let text = "<function=write>\n<parameter=text>\nUse <parameter=name> to open one.\n</parameter>\n<parameter=path>\na.md\n</parameter>\n</function>";
+        let calls = parse_tool_calls(text);
+        assert_eq!(calls[0].arguments["text"], json!("Use <parameter=name> to open one."));
+        assert_eq!(calls[0].arguments["path"], json!("a.md"));
+        let calls = parse_tool_calls("<function=add><parameter=a>1</parameter><parameter=b>2</parameter></function>");
+        assert_eq!(Value::Object(calls[0].arguments.clone()), json!({"a": 1, "b": 2}));
+    }
+
+    #[test]
     fn parses_openai_string_arguments_and_bare_object() {
         let calls = parse_tool_calls(r#"{"name": "search", "arguments": "{\"query\": \"roadmap\"}"}"#);
         assert_eq!(calls[0].arguments["query"], json!("roadmap"));
