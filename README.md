@@ -56,7 +56,7 @@ fn main() {
 }
 ```
 
-Building the crate needs the same toolchain as building from source (CMake, libclang, and the Vulkan SDK when the `vulkan` feature is on).
+Building the crate needs the same toolchain as building from source (CMake, libclang, fontconfig on Linux, and the Vulkan SDK when the `vulkan` feature is on).
 
 ### Installation
 
@@ -77,7 +77,7 @@ irm https://smartloop.ai/install.ps1 | iex
 **From source:**
 
 > [!NOTE]
-> Requires a [Rust toolchain](https://rustup.rs/) (1.85+), CMake and a C/C++ compiler with libclang (Xcode command line tools on macOS, `build-essential cmake libclang-dev` on Debian/Ubuntu, Visual Studio Build Tools + LLVM on Windows). llama.cpp is compiled into the binary with the GPU backend for your platform — Metal on macOS, Vulkan on Linux/Windows (works with NVIDIA, AMD, and Intel GPUs), which additionally needs the [Vulkan SDK](https://vulkan.lunarg.com/sdk/home).
+> Requires a [Rust toolchain](https://rustup.rs/) (1.85+), CMake and a C/C++ compiler with libclang (Xcode command line tools on macOS, `build-essential cmake libclang-dev pkg-config libfontconfig1-dev` on Debian/Ubuntu (`fontconfig-devel` on Fedora/RHEL; PDF reading's system fonts need it), Visual Studio Build Tools + LLVM on Windows). llama.cpp is compiled into the binary with the GPU backend for your platform — Metal on macOS, Vulkan on Linux/Windows (works with NVIDIA, AMD, and Intel GPUs), which additionally needs the [Vulkan SDK](https://vulkan.lunarg.com/sdk/home).
 
 ```bash
 git clone https://github.com/smartloop-labs/smartloop.git
