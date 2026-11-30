@@ -14,6 +14,20 @@ const KV_ELEM_BYTES: u64 = 2;
 /// Bytes per recurrent-state element; llama.cpp keeps it in f32.
 const RECURRENT_ELEM_BYTES: u64 = 4;
 
+/// Bytes per f32 element of a compute-buffer tile.
+const COMPUTE_ELEM_BYTES: u64 = 4;
+
+/// llama.cpp pads each sliding-window cache stream to this many cells.
+const SWA_CELL_PAD: u64 = 256;
+
+/// Context sizes are rounded down to this, as llama.cpp's own fitter does.
+const CTX_ALIGN: u64 = 256;
+
+/// Without flash attention the compute buffer holds an
+/// n_head × n_ubatch × n_ctx f32 KQ tile; scratch around it adds ~10%
+/// (Gemma 4 12B at 54k measured 2.5GB).
+const KQ_TILE_OVERHEAD: f64 = 1.1;
+
 /// llama.cpp's default sliding-window layout for an architecture whose
 /// header carries no pattern array: every `n_pattern`th layer is full
 /// attention, the last of each group unless `dense_first`.
@@ -79,6 +93,57 @@ pub struct KvProfile {
     pub n_vocab: u64,
     /// Trained context length.
     pub context_length: Option<u32>,
+}
+
+/// The llama.cpp context parameters that change how much memory a context
+/// of a given size takes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ContextShape {
+    /// Parallel sequences (`n_seq_max`); each gets its own cache stream.
+    pub n_seq: u32,
+    pub n_ubatch: u32,
+    pub flash_attn: bool,
+    /// Context checkpoints kept per sequence.
+    pub checkpoints: u32,
+}
+
+impl ContextShape {
+    /// One sequence, no checkpoints.
+    pub fn single(n_ubatch: u32, flash_attn: bool) -> Self {
+        Self { n_seq: 1, n_ubatch, flash_attn, checkpoints: 0 }
+    }
+}
+
+/// Estimated memory of a context beyond the model weights, by part.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct KvEstimate {
+    pub full: u64,
+    pub swa: u64,
+    pub recurrent: u64,
+    pub compute: u64,
+    pub checkpoints: u64,
+}
+
+impl KvEstimate {
+    pub fn total(&self) -> u64 {
+        self.full + self.swa + self.recurrent + self.compute + self.checkpoints
+    }
+}
+
+impl std::fmt::Display for KvEstimate {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let mib = |b: u64| b as f64 / (1024.0 * 1024.0);
+        write!(
+            f,
+            "{:.0} MiB (full {:.0}, swa {:.0}, recurrent {:.0}, compute {:.0}, checkpoints {:.0})",
+            mib(self.total()),
+            mib(self.full),
+            mib(self.swa),
+            mib(self.recurrent),
+            mib(self.compute),
+            mib(self.checkpoints)
+        )
+    }
 }
 
 impl KvProfile {
@@ -166,6 +231,72 @@ impl KvProfile {
 
     pub fn count(&self, kind: LayerKind) -> usize {
         self.layers.iter().filter(|k| **k == kind).count()
+    }
+
+    /// Memory a context of `n_ctx` tokens (across all sequences) takes on
+    /// top of the weights.
+    pub fn estimate(&self, n_ctx: u64, shape: ContextShape) -> KvEstimate {
+        let n_seq = u64::from(shape.n_seq.max(1));
+        let n_ubatch = u64::from(shape.n_ubatch.max(1));
+        let n_ctx_seq = n_ctx / n_seq;
+
+        let swa_cells = if self.swa_bytes_per_cell > 0 {
+            let cells = n_ctx_seq.min(u64::from(self.n_swa) + n_ubatch);
+            cells.div_ceil(SWA_CELL_PAD) * SWA_CELL_PAD * n_seq
+        } else {
+            0
+        };
+        let logits = n_ubatch * self.n_vocab * COMPUTE_ELEM_BYTES;
+        let kq = if shape.flash_attn {
+            0
+        } else {
+            (self.kq_bytes_per_token(n_ubatch) * n_ctx_seq as f64).ceil() as u64
+        };
+        KvEstimate {
+            full: self.full_bytes_per_token * n_ctx,
+            swa: self.swa_bytes_per_cell * swa_cells,
+            recurrent: self.recurrent_bytes_per_seq * n_seq,
+            compute: logits + kq,
+            checkpoints: self.checkpoint_bytes(n_ctx_seq) * u64::from(shape.checkpoints) * n_seq,
+        }
+    }
+
+    /// One sequence's state snapshot: its recurrent state and the
+    /// sliding-window cells it can see.
+    pub fn checkpoint_bytes(&self, n_ctx_seq: u64) -> u64 {
+        self.recurrent_bytes_per_seq + self.swa_bytes_per_cell * n_ctx_seq.min(u64::from(self.n_swa))
+    }
+
+    /// The non-flash-attention KQ tile's cost per context token.
+    fn kq_bytes_per_token(&self, n_ubatch: u64) -> f64 {
+        (u64::from(self.n_head_max) * n_ubatch * COMPUTE_ELEM_BYTES) as f64 * KQ_TILE_OVERHEAD
+    }
+
+    /// The widest context (across all sequences) whose estimate fits in
+    /// `budget_bytes`, rounded down to 256. It is capped at `ceiling` and
+    /// the trained context length, and never under `floor`.
+    pub fn ctx_for_budget(&self, budget_bytes: u64, shape: ContextShape, floor: u64, ceiling: u64) -> u64 {
+        let n_seq = u64::from(shape.n_seq.max(1));
+        let trained = self.context_length.map_or(u64::MAX, |n| u64::from(n).saturating_mul(n_seq));
+        let cap = ceiling.min(trained);
+
+        // The terms that stop growing once the window is full, at their
+        // largest, plus the logits tile; full KV and KQ grow per token.
+        let n_ubatch = u64::from(shape.n_ubatch.max(1));
+        let saturated = self.estimate((u64::from(self.n_swa) + n_ubatch) * n_seq, shape);
+        let fixed = saturated.swa + saturated.recurrent + saturated.checkpoints + self.estimate(0, shape).compute;
+        let kq_per_token = if shape.flash_attn { 0.0 } else { self.kq_bytes_per_token(n_ubatch) / n_seq as f64 };
+        let per_token = self.full_bytes_per_token as f64 + kq_per_token;
+
+        let fits = if budget_bytes <= fixed {
+            0
+        } else if per_token <= 0.0 {
+            u64::MAX
+        } else {
+            ((budget_bytes - fixed) as f64 / per_token) as u64
+        };
+        let aligned = fits.min(cap) / CTX_ALIGN * CTX_ALIGN;
+        aligned.max(floor)
     }
 }
 
@@ -260,11 +391,10 @@ mod tests {
         (0..n).map(|il| il % 6 != 5).collect()
     }
 
-    #[test]
-    fn gemma4_12b_costs_only_global_layers_per_token() {
+    fn gemma4_12b() -> KvProfile {
         let pattern = gemma_pattern(48);
         let kv_heads: Vec<u32> = pattern.iter().map(|swa| if *swa { 8 } else { 1 }).collect();
-        let p = profile(&[
+        profile(&[
             ("general.architecture", V::Str("gemma4")),
             ("gemma4.block_count", V::U32(48)),
             ("gemma4.context_length", V::U32(262144)),
@@ -278,7 +408,13 @@ mod tests {
             ("gemma4.attention.sliding_window_pattern", V::Bools(&pattern)),
             ("gemma4.attention.key_length_swa", V::U32(256)),
             ("gemma4.attention.value_length_swa", V::U32(256)),
-        ]);
+            ("gemma4.vocab_size", V::U32(262144)),
+        ])
+    }
+
+    #[test]
+    fn gemma4_12b_costs_only_global_layers_per_token() {
+        let p = gemma4_12b();
         assert_eq!((p.count(LayerKind::Full), p.count(LayerKind::Swa)), (8, 40));
         assert_eq!(p.full_bytes_per_token, 8 * 1 * 1024 * 2);
         assert_eq!(p.swa_bytes_per_cell, 40 * 8 * 512 * 2);
@@ -329,6 +465,7 @@ mod tests {
         profile(&[
             ("general.architecture", V::Str("qwen35")),
             ("qwen35.block_count", V::U32(blocks)),
+            ("qwen35.context_length", V::U32(262144)),
             ("qwen35.attention.head_count", V::U32(16)),
             ("qwen35.attention.head_count_kv", V::U32(kv_heads)),
             ("qwen35.attention.key_length", V::U32(256)),
@@ -400,6 +537,88 @@ mod tests {
         ]);
         assert_eq!(p.count(LayerKind::Full), 4);
         assert_eq!(p.n_swa, 0);
+    }
+
+    const MIB: u64 = 1024 * 1024;
+    const GIB: u64 = 1024 * MIB;
+
+    #[test]
+    fn sliding_window_cache_is_window_plus_ubatch_padded() {
+        let p = gemma4_12b();
+        let e = p.estimate(65536, ContextShape::single(512, true));
+        // llama.cpp allocates PAD(1024 + 512, 256) = 1536 cells.
+        assert_eq!(e.swa, 1536 * p.swa_bytes_per_cell);
+        assert_eq!(e.full, 65536 * 16384);
+        // A context shorter than the window caps the cache at the context.
+        assert_eq!(p.estimate(700, ContextShape::single(512, true)).swa, 768 * p.swa_bytes_per_cell);
+    }
+
+    #[test]
+    fn compute_buffer_matches_measured_gemma_sizes() {
+        let p = gemma4_12b();
+        let with_fa = p.estimate(54 * 1024, ContextShape::single(512, true)).compute;
+        let without = p.estimate(54 * 1024, ContextShape::single(512, false)).compute;
+        // Measured at 54k: 527MB with flash attention, 2.5GB without.
+        assert!((500 * MIB..560 * MIB).contains(&with_fa), "{with_fa}");
+        assert!((2 * GIB + 200 * MIB..2 * GIB + 600 * MIB).contains(&without), "{without}");
+    }
+
+    #[test]
+    fn checkpoints_copy_recurrent_state_and_the_window() {
+        let gemma = gemma4_12b();
+        // Measured ~320MB per Gemma sliding-window checkpoint.
+        assert_eq!(gemma.checkpoint_bytes(65536), 1024 * gemma.swa_bytes_per_cell);
+        let qwen = qwen35(33, 4, 4096, 32);
+        assert_eq!(qwen.checkpoint_bytes(65536), qwen.recurrent_bytes_per_seq);
+        let shape = ContextShape { checkpoints: 3, ..ContextShape::single(512, true) };
+        assert_eq!(qwen.estimate(8192, shape).checkpoints, 3 * qwen.recurrent_bytes_per_seq);
+    }
+
+    #[test]
+    fn each_sequence_gets_its_own_window_and_state() {
+        let gemma = gemma4_12b();
+        let shape = ContextShape { n_seq: 4, ..ContextShape::single(512, true) };
+        assert_eq!(gemma.estimate(4 * 8192, shape).swa, 4 * 1536 * gemma.swa_bytes_per_cell);
+        let qwen = qwen35(25, 2, 2048, 16);
+        assert_eq!(qwen.estimate(4 * 8192, shape).recurrent, 4 * qwen.recurrent_bytes_per_seq);
+    }
+
+    #[test]
+    fn budget_inverts_the_estimate() {
+        for p in [gemma4_12b(), qwen35(33, 4, 4096, 32)] {
+            for flash_attn in [true, false] {
+                let shape = ContextShape::single(512, flash_attn);
+                for n_ctx in [16384u64, 40960, 100_352] {
+                    let budget = p.estimate(n_ctx, shape).total();
+                    let got = p.ctx_for_budget(budget, shape, 0, u64::MAX);
+                    assert!(got <= n_ctx && got + 256 > n_ctx, "{} fa={flash_attn}: {n_ctx} -> {got}", p.arch);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn budget_respects_floor_ceiling_and_trained_length() {
+        let p = gemma4_12b();
+        let shape = ContextShape::single(512, true);
+        assert_eq!(p.ctx_for_budget(0, shape, 4096, u64::MAX), 4096);
+        assert_eq!(p.ctx_for_budget(100 * GIB, shape, 4096, 131072), 131072);
+        assert_eq!(p.ctx_for_budget(100 * GIB, shape, 4096, u64::MAX), 262144);
+        let no_kv = KvProfile { full_bytes_per_token: 0, swa_bytes_per_cell: 0, n_swa: 0, context_length: None, ..p };
+        assert_eq!(no_kv.ctx_for_budget(GIB, shape, 0, 65536), 65536);
+    }
+
+    #[test]
+    fn hybrid_gets_a_wider_window_than_a_dense_model_of_equal_layers() {
+        // 12GB spare: the 4B hybrid charges 32KiB/token, a dense 33-layer
+        // model with the same heads would charge 4x that.
+        let hybrid = qwen35(33, 4, 4096, 32);
+        let dense = KvProfile { full_bytes_per_token: 32 * 4 * 512 * 2, recurrent_bytes_per_seq: 0, ..hybrid.clone() };
+        let shape = ContextShape::single(512, true);
+        let wide = hybrid.ctx_for_budget(12 * GIB, shape, 0, u64::MAX);
+        let narrow = dense.ctx_for_budget(12 * GIB, shape, 0, u64::MAX);
+        assert_eq!(wide, 262144);
+        assert!(narrow < 100_000, "{narrow}");
     }
 
     #[test]
