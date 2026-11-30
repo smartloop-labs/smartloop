@@ -13,7 +13,7 @@ use serial_test::serial;
 use smartloop::api::services::model_service::{ModelServiceHooks, large_model_ctx_shape, widened_ctx_cap};
 use smartloop::llms::base_llm::CallOptions;
 use smartloop::llms::gguf_header::test_support::write_flat_gguf;
-use smartloop::llms::kv_profile::KvProfile;
+use smartloop::llms::kv_profile::{KvProfile, LayerGroup};
 use smartloop::llms::llama_cpp::{
     ChatCompletionOutput, ChatCompletionRequest, LlamaCpp, LlamaModel, LlamaState, LlamaToken,
 };
@@ -25,15 +25,9 @@ use crate::shared::model_service_a::bare_service;
 /// A model whose context costs 0.5GB per 4096 tokens and nothing else.
 fn flat() -> KvProfile {
     KvProfile {
-        arch: "test".into(),
-        layers: Vec::new(),
-        full_bytes_per_token: 128 * 1024,
-        swa_bytes_per_cell: 0,
-        n_swa: 0,
-        recurrent_bytes_per_seq: 0,
-        n_head_max: 0,
-        n_vocab: 0,
-        context_length: None,
+        full: LayerGroup { layers: 1, k_bytes: 64 * 1024, v_bytes: 64 * 1024 },
+        v_row_max: 64 * 1024,
+        ..KvProfile::default()
     }
 }
 

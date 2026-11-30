@@ -7,33 +7,33 @@
 //! exceed context window of 8192".
 
 use smartloop::api::services::model_service::widened_ctx_cap;
-use smartloop::llms::kv_profile::{ContextShape, KvProfile};
+use smartloop::llms::kv_profile::{ContextShape, KvProfile, LayerGroup};
 use smartloop::llms::llm_factory::LlmFactory;
 
-const SHAPE: ContextShape = ContextShape { n_seq: 1, n_ubatch: 512, flash_attn: false, checkpoints: 0 };
+const SHAPE: ContextShape = ContextShape { n_seq: 1, n_ubatch: 512, flash_attn: false, swa_full: true, checkpoints: 0 };
 
-fn profile(full_bytes_per_token: u64, recurrent_bytes_per_seq: u64) -> KvProfile {
+/// `layers` full-attention layers of 4 KV heads × `head_dim`.
+fn profile(layers: u64, head_dim: u64, recurrent_bytes_per_seq: u64) -> KvProfile {
+    let row = 4 * head_dim * 2;
     KvProfile {
-        arch: "test".into(),
-        layers: Vec::new(),
-        full_bytes_per_token,
-        swa_bytes_per_cell: 0,
-        n_swa: 0,
+        full: LayerGroup { layers, k_bytes: layers * row, v_bytes: layers * row },
+        v_row_max: row,
         recurrent_bytes_per_seq,
         n_head_max: 24,
         n_vocab: 152_064,
         context_length: Some(262_144),
+        ..KvProfile::default()
     }
 }
 
-/// Qwen3-Coder-30B-A3B: 48 full-attention layers × 4 KV heads × 256.
+/// Qwen3-Coder-30B-A3B: 48 full-attention layers × 4 KV heads × 128.
 fn dense() -> KvProfile {
-    profile(48 * 4 * 512 * 2, 0)
+    profile(48, 128, 0)
 }
 
 /// Qwen3.8-27B: only 16 of its 64 layers keep a KV cache.
 fn hybrid() -> KvProfile {
-    profile(16 * 4 * 512 * 2, 157_000_000)
+    profile(16, 256, 157_000_000)
 }
 
 #[test]
@@ -46,8 +46,8 @@ fn test_a_27b_model_on_a_40gb_gpu_gets_a_wide_context() {
 #[test]
 fn test_a_hybrid_model_outgrows_a_dense_one_in_the_same_memory() {
     // A 4B hybrid sat at the 16k floor on a 24GB machine with memory free.
-    let hybrid = LlmFactory::ctx_for_memory(14.0, 24.0, 3.0, Some(&hybrid()), SHAPE, 4096);
-    let dense = LlmFactory::ctx_for_memory(14.0, 24.0, 3.0, Some(&dense()), SHAPE, 4096);
+    let hybrid = LlmFactory::ctx_for_memory(10.0, 24.0, 3.0, Some(&hybrid()), SHAPE, 4096);
+    let dense = LlmFactory::ctx_for_memory(10.0, 24.0, 3.0, Some(&dense()), SHAPE, 4096);
     assert!(hybrid > dense, "{hybrid} vs {dense}");
     assert!(dense > 16384, "{dense}");
 }

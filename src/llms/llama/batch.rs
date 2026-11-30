@@ -194,7 +194,7 @@ impl Llama {
     /// resolves itself, so it is costed as off.
     fn batch_shape(&self, slots: usize) -> ContextShape {
         let n_ubatch = self.n_batch.max(slots).min(MAX_N_UBATCH);
-        ContextShape { n_seq: slots as u32, n_ubatch: n_ubatch as u32, flash_attn: false, checkpoints: 0 }
+        ContextShape { n_seq: slots as u32, ..ContextShape::single(n_ubatch as u32, false) }
     }
 
     /// The largest slot count (1, 2, 4, ... up to `max`) whose step

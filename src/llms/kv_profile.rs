@@ -33,10 +33,12 @@ const SWA_CELL_PAD: u64 = 256;
 /// Context sizes are rounded down to this, as llama.cpp's own fitter does.
 const CTX_ALIGN: u64 = 256;
 
-/// Without flash attention the compute buffer holds an
-/// n_head × n_ubatch × n_ctx f32 KQ tile; scratch around it adds ~10%
-/// (Gemma 4 12B at 54k measured 2.5GB).
-const KQ_TILE_OVERHEAD: f64 = 1.1;
+/// llama.cpp takes n_ctx as a u32.
+const MAX_CTX: u64 = u32::MAX as u64;
+
+/// llama.cpp's default for `swa_full`, which every context here keeps: the
+/// sliding-window layers get a cell per context token, like full ones.
+pub const LLAMA_DEFAULT_SWA_FULL: bool = true;
 
 /// llama.cpp's default sliding-window layout for an architecture whose
 /// header carries no pattern array: every `n_pattern`th layer is full
@@ -85,15 +87,34 @@ pub enum LayerKind {
     NoKv,
 }
 
+/// The K and V bytes one cache cell costs, summed over a group of layers.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct LayerGroup {
+    pub layers: u64,
+    pub k_bytes: u64,
+    pub v_bytes: u64,
+}
+
+impl LayerGroup {
+    /// Bytes per cell. Without flash attention V is stored transposed and
+    /// llama.cpp pads every layer's V row to the widest, `v_row_max`.
+    pub fn bytes_per_cell(&self, flash_attn: bool, v_row_max: u64) -> u64 {
+        let v = if flash_attn { self.v_bytes } else { self.v_bytes.max(v_row_max * self.layers) };
+        self.k_bytes + v
+    }
+}
+
 /// Per-model memory costs that scale with context and sequences.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct KvProfile {
     pub arch: String,
     pub layers: Vec<LayerKind>,
-    /// KV bytes per context token across the full-attention layers.
-    pub full_bytes_per_token: u64,
-    /// KV bytes per cell across the sliding-window layers.
-    pub swa_bytes_per_cell: u64,
+    /// Full-attention layers, per context token.
+    pub full: LayerGroup,
+    /// Sliding-window layers, per cache cell.
+    pub swa: LayerGroup,
+    /// Widest V row of any layer, in bytes.
+    pub v_row_max: u64,
     /// Sliding window in tokens; 0 when no layer slides.
     pub n_swa: u32,
     /// Recurrent state bytes per sequence across the recurrent layers.
@@ -113,14 +134,16 @@ pub struct ContextShape {
     pub n_seq: u32,
     pub n_ubatch: u32,
     pub flash_attn: bool,
+    /// Sliding-window layers cache the whole context instead of the window.
+    pub swa_full: bool,
     /// Context checkpoints kept per sequence.
     pub checkpoints: u32,
 }
 
 impl ContextShape {
-    /// One sequence, no checkpoints.
+    /// One sequence, llama.cpp's default `swa_full`, no checkpoints.
     pub fn single(n_ubatch: u32, flash_attn: bool) -> Self {
-        Self { n_seq: 1, n_ubatch, flash_attn, checkpoints: 0 }
+        Self { n_seq: 1, n_ubatch, flash_attn, swa_full: LLAMA_DEFAULT_SWA_FULL, checkpoints: 0 }
     }
 }
 
@@ -221,21 +244,28 @@ impl KvProfile {
             .collect();
 
         let recurrent_per_layer = recurrent_state_elems(h);
-        let mut full_bytes_per_token = 0;
-        let mut swa_bytes_per_cell = 0;
+        let mut full = LayerGroup::default();
+        let mut swa = LayerGroup::default();
         let mut recurrent_bytes_per_seq = 0;
+        let mut v_row_max = 0;
         for (il, kind) in layers.iter().enumerate() {
             let kv_heads = u64::from(n_head_kv[il]);
-            match kind {
-                LayerKind::Full => {
-                    full_bytes_per_token += kv_heads * u64::from(key_len + value_len) * KV_ELEM_BYTES;
+            let (k_len, v_len) = if is_swa[il] { (key_len_swa, value_len_swa) } else { (key_len, value_len) };
+            let (k_row, v_row) = (kv_heads * u64::from(k_len) * KV_ELEM_BYTES, kv_heads * u64::from(v_len) * KV_ELEM_BYTES);
+            // llama.cpp takes the widest V over every layer, cached or not.
+            v_row_max = v_row_max.max(v_row);
+            let group = match kind {
+                LayerKind::Full => &mut full,
+                LayerKind::Swa => &mut swa,
+                LayerKind::Recurrent => {
+                    recurrent_bytes_per_seq += recurrent_per_layer * RECURRENT_ELEM_BYTES;
+                    continue;
                 }
-                LayerKind::Swa => {
-                    swa_bytes_per_cell += kv_heads * u64::from(key_len_swa + value_len_swa) * KV_ELEM_BYTES;
-                }
-                LayerKind::Recurrent => recurrent_bytes_per_seq += recurrent_per_layer * RECURRENT_ELEM_BYTES,
-                LayerKind::NoKv => {}
-            }
+                LayerKind::NoKv => continue,
+            };
+            group.layers += 1;
+            group.k_bytes += k_row;
+            group.v_bytes += v_row;
         }
 
         let n_vocab = h
@@ -245,9 +275,10 @@ impl KvProfile {
         Some(Self {
             arch,
             layers,
-            full_bytes_per_token,
-            swa_bytes_per_cell,
-            n_swa: if swa_bytes_per_cell > 0 { n_swa } else { 0 },
+            full,
+            swa,
+            v_row_max,
+            n_swa: if swa.layers > 0 { n_swa } else { 0 },
             recurrent_bytes_per_seq,
             n_head_max: n_head_scalar,
             n_vocab,
@@ -259,43 +290,61 @@ impl KvProfile {
         self.layers.iter().filter(|k| **k == kind).count()
     }
 
+    /// KV bytes per context token across the full-attention layers.
+    pub fn full_bytes_per_token(&self, flash_attn: bool) -> u64 {
+        self.full.bytes_per_cell(flash_attn, self.v_row_max)
+    }
+
+    /// KV bytes per cache cell across the sliding-window layers.
+    pub fn swa_bytes_per_cell(&self, flash_attn: bool) -> u64 {
+        self.swa.bytes_per_cell(flash_attn, self.v_row_max)
+    }
+
+    /// Sliding-window cells one sequence's cache stream holds.
+    fn swa_cells_per_seq(&self, n_ctx_seq: u64, shape: ContextShape) -> u64 {
+        if self.swa.layers == 0 {
+            0
+        } else if shape.swa_full {
+            n_ctx_seq
+        } else {
+            let cells = n_ctx_seq.min(u64::from(self.n_swa) + u64::from(shape.n_ubatch.max(1)));
+            cells.div_ceil(SWA_CELL_PAD) * SWA_CELL_PAD
+        }
+    }
+
     /// Memory a context of `n_ctx` tokens (across all sequences) takes on
     /// top of the weights.
+    ///
+    /// The compute buffer is the larger of the logits tile and, without
+    /// flash attention, the n_head × n_ubatch × n_kv f32 KQ tile: llama.cpp
+    /// reuses one buffer for both. Graph scratch around them (100–400 MiB)
+    /// is left to the callers' load overhead.
     pub fn estimate(&self, n_ctx: u64, shape: ContextShape) -> KvEstimate {
         let n_seq = u64::from(shape.n_seq.max(1));
         let n_ubatch = u64::from(shape.n_ubatch.max(1));
         let n_ctx_seq = n_ctx / n_seq;
+        let swa_cells = self.swa_cells_per_seq(n_ctx_seq, shape);
 
-        let swa_cells = if self.swa_bytes_per_cell > 0 {
-            let cells = n_ctx_seq.min(u64::from(self.n_swa) + n_ubatch);
-            cells.div_ceil(SWA_CELL_PAD) * SWA_CELL_PAD * n_seq
-        } else {
-            0
-        };
         let logits = n_ubatch * self.n_vocab * COMPUTE_ELEM_BYTES;
         let kq = if shape.flash_attn {
             0
         } else {
-            (self.kq_bytes_per_token(n_ubatch) * n_ctx_seq as f64).ceil() as u64
+            let n_kv = if self.full.layers > 0 { n_ctx_seq } else { swa_cells };
+            u64::from(self.n_head_max) * n_ubatch * n_kv * COMPUTE_ELEM_BYTES
         };
         KvEstimate {
-            full: self.full_bytes_per_token * n_ctx,
-            swa: self.swa_bytes_per_cell * swa_cells,
+            full: self.full_bytes_per_token(shape.flash_attn).saturating_mul(n_ctx),
+            swa: self.swa_bytes_per_cell(shape.flash_attn).saturating_mul(swa_cells * n_seq),
             recurrent: self.recurrent_bytes_per_seq * n_seq,
-            compute: logits + kq,
-            checkpoints: self.checkpoint_bytes(n_ctx_seq) * u64::from(shape.checkpoints) * n_seq,
+            compute: logits.max(kq),
+            checkpoints: self.checkpoint_bytes(n_ctx_seq, shape.flash_attn) * u64::from(shape.checkpoints) * n_seq,
         }
     }
 
     /// One sequence's state snapshot: its recurrent state and the
     /// sliding-window cells it can see.
-    pub fn checkpoint_bytes(&self, n_ctx_seq: u64) -> u64 {
-        self.recurrent_bytes_per_seq + self.swa_bytes_per_cell * n_ctx_seq.min(u64::from(self.n_swa))
-    }
-
-    /// The non-flash-attention KQ tile's cost per context token.
-    fn kq_bytes_per_token(&self, n_ubatch: u64) -> f64 {
-        (u64::from(self.n_head_max) * n_ubatch * COMPUTE_ELEM_BYTES) as f64 * KQ_TILE_OVERHEAD
+    pub fn checkpoint_bytes(&self, n_ctx_seq: u64, flash_attn: bool) -> u64 {
+        self.recurrent_bytes_per_seq + self.swa_bytes_per_cell(flash_attn) * n_ctx_seq.min(u64::from(self.n_swa))
     }
 
     /// The widest context (across all sequences) whose estimate fits in
@@ -304,25 +353,21 @@ impl KvProfile {
     pub fn ctx_for_budget(&self, budget_bytes: u64, shape: ContextShape, floor: u64, ceiling: u64) -> u64 {
         let n_seq = u64::from(shape.n_seq.max(1));
         let trained = self.context_length.map_or(u64::MAX, |n| u64::from(n).saturating_mul(n_seq));
-        let cap = ceiling.min(trained);
+        let cap = ceiling.min(trained).min(MAX_CTX);
+        let fits = |n_ctx: u64| self.estimate(n_ctx, shape).total() <= budget_bytes;
 
-        // The terms that stop growing once the window is full, at their
-        // largest, plus the logits tile; full KV and KQ grow per token.
-        let n_ubatch = u64::from(shape.n_ubatch.max(1));
-        let saturated = self.estimate((u64::from(self.n_swa) + n_ubatch) * n_seq, shape);
-        let fixed = saturated.swa + saturated.recurrent + saturated.checkpoints + self.estimate(0, shape).compute;
-        let kq_per_token = if shape.flash_attn { 0.0 } else { self.kq_bytes_per_token(n_ubatch) / n_seq as f64 };
-        let per_token = self.full_bytes_per_token as f64 + kq_per_token;
-
-        let fits = if budget_bytes <= fixed {
-            0
-        } else if per_token <= 0.0 {
-            u64::MAX
+        // The estimate only grows with n_ctx: find the last size that fits.
+        let widest = if fits(cap) {
+            cap
         } else {
-            ((budget_bytes - fixed) as f64 / per_token) as u64
+            let (mut lo, mut hi) = (0, cap);
+            while lo + 1 < hi {
+                let mid = lo + (hi - lo) / 2;
+                if fits(mid) { lo = mid } else { hi = mid }
+            }
+            lo
         };
-        let aligned = fits.min(cap) / CTX_ALIGN * CTX_ALIGN;
-        aligned.max(floor)
+        (widest / CTX_ALIGN * CTX_ALIGN).max(floor)
     }
 }
 
@@ -442,8 +487,8 @@ mod tests {
     fn gemma4_12b_costs_only_global_layers_per_token() {
         let p = gemma4_12b();
         assert_eq!((p.count(LayerKind::Full), p.count(LayerKind::Swa)), (8, 40));
-        assert_eq!(p.full_bytes_per_token, 8 * 1 * 1024 * 2);
-        assert_eq!(p.swa_bytes_per_cell, 40 * 8 * 512 * 2);
+        assert_eq!(p.full_bytes_per_token(true), 8 * 1 * 1024 * 2);
+        assert_eq!(p.swa_bytes_per_cell(true), 40 * 8 * 512 * 2);
         assert_eq!(p.n_swa, 1024);
         assert_eq!(p.recurrent_bytes_per_seq, 0);
         assert_eq!(p.context_length, Some(262144));
@@ -465,8 +510,8 @@ mod tests {
             ("gemma4.attention.value_length_swa", V::U32(256)),
         ]);
         assert_eq!((p.count(LayerKind::Full), p.count(LayerKind::Swa), p.count(LayerKind::NoKv)), (4, 20, 18));
-        assert_eq!(p.full_bytes_per_token, 4 * 2 * 1024 * 2);
-        assert_eq!(p.swa_bytes_per_cell, 20 * 2 * 512 * 2);
+        assert_eq!(p.full_bytes_per_token(true), 4 * 2 * 1024 * 2);
+        assert_eq!(p.swa_bytes_per_cell(true), 20 * 2 * 512 * 2);
     }
 
     #[test]
@@ -482,8 +527,8 @@ mod tests {
             ("tokenizer.ggml.tokens", V::Strs(&["a", "b"])),
         ]);
         assert_eq!((p.count(LayerKind::Full), p.count(LayerKind::Swa)), (4, 22));
-        assert_eq!(p.full_bytes_per_token, 4 * 512 * 2);
-        assert_eq!(p.swa_bytes_per_cell, 22 * 512 * 2);
+        assert_eq!(p.full_bytes_per_token(true), 4 * 512 * 2);
+        assert_eq!(p.swa_bytes_per_cell(true), 22 * 512 * 2);
         assert_eq!(p.n_vocab, 2);
     }
 
@@ -515,12 +560,12 @@ mod tests {
         );
         assert_eq!(p.layers[3], LayerKind::Full);
         assert_eq!(p.layers[24], LayerKind::NoKv);
-        assert_eq!(p.full_bytes_per_token, 6 * 2 * 512 * 2);
+        assert_eq!(p.full_bytes_per_token(true), 6 * 2 * 512 * 2);
         // 18 layers × (conv 3·(2048 + 2·16·128) + state 128·2048) × f32.
         assert_eq!(p.recurrent_bytes_per_seq, 18 * (3 * 6144 + 128 * 2048) * 4);
 
         let p4b = qwen35(33, 4, 4096, 32);
-        assert_eq!(p4b.full_bytes_per_token, 8 * 4 * 512 * 2);
+        assert_eq!(p4b.full_bytes_per_token(true), 8 * 4 * 512 * 2);
         assert_eq!(p4b.recurrent_bytes_per_seq, 24 * (3 * 8192 + 128 * 4096) * 4);
     }
 
@@ -535,8 +580,8 @@ mod tests {
             ("qwen3moe.attention.value_length", V::U32(128)),
         ]);
         assert_eq!(p.count(LayerKind::Full), 48);
-        assert_eq!(p.full_bytes_per_token, 48 * 4 * 256 * 2);
-        assert_eq!((p.swa_bytes_per_cell, p.n_swa, p.recurrent_bytes_per_seq), (0, 0, 0));
+        assert_eq!(p.full_bytes_per_token(true), 48 * 4 * 256 * 2);
+        assert_eq!((p.swa_bytes_per_cell(true), p.n_swa, p.recurrent_bytes_per_seq), (0, 0, 0));
     }
 
     #[test]
@@ -548,7 +593,7 @@ mod tests {
             ("llama.attention.head_count", V::U32(32)),
         ]);
         // No head_count_kv: one KV head per attention head, 128 wide.
-        assert_eq!(p.full_bytes_per_token, 2 * 32 * 256 * 2);
+        assert_eq!(p.full_bytes_per_token(true), 2 * 32 * 256 * 2);
     }
 
     #[test]
@@ -568,34 +613,57 @@ mod tests {
     const MIB: u64 = 1024 * 1024;
     const GIB: u64 = 1024 * MIB;
 
-    #[test]
-    fn sliding_window_cache_is_window_plus_ubatch_padded() {
-        let p = gemma4_12b();
-        let e = p.estimate(65536, ContextShape::single(512, true));
-        // llama.cpp allocates PAD(1024 + 512, 256) = 1536 cells.
-        assert_eq!(e.swa, 1536 * p.swa_bytes_per_cell);
-        assert_eq!(e.full, 65536 * 16384);
-        // A context shorter than the window caps the cache at the context.
-        assert_eq!(p.estimate(700, ContextShape::single(512, true)).swa, 768 * p.swa_bytes_per_cell);
+    /// A context that sizes sliding-window layers to the window.
+    fn windowed(flash_attn: bool) -> ContextShape {
+        ContextShape { swa_full: false, ..ContextShape::single(512, flash_attn) }
     }
 
     #[test]
-    fn compute_buffer_matches_measured_gemma_sizes() {
+    fn sliding_window_cache_is_window_plus_ubatch_padded() {
         let p = gemma4_12b();
-        let with_fa = p.estimate(54 * 1024, ContextShape::single(512, true)).compute;
-        let without = p.estimate(54 * 1024, ContextShape::single(512, false)).compute;
-        // Measured at 54k: 527MB with flash attention, 2.5GB without.
-        assert!((500 * MIB..560 * MIB).contains(&with_fa), "{with_fa}");
-        assert!((2 * GIB + 200 * MIB..2 * GIB + 600 * MIB).contains(&without), "{without}");
+        let e = p.estimate(65536, windowed(true));
+        // llama.cpp allocates PAD(1024 + 512, 256) = 1536 cells.
+        assert_eq!(e.swa, 1536 * p.swa_bytes_per_cell(true));
+        assert_eq!(e.full, 65536 * 16384);
+        // A context shorter than the window caps the cache at the context.
+        assert_eq!(p.estimate(700, windowed(true)).swa, 768 * p.swa_bytes_per_cell(true));
+    }
+
+    #[test]
+    fn a_full_sliding_window_cache_grows_with_the_context() {
+        // llama.cpp's default `swa_full`: 32768 cells × 40 layers = 10GiB.
+        let p = gemma4_12b();
+        assert_eq!(p.estimate(32768, ContextShape::single(512, true)).swa, 10 * GIB);
+    }
+
+    #[test]
+    fn without_flash_attention_v_rows_pad_to_the_widest_layer() {
+        // Gemma 4 12B's global V rows (1 head × 512) pad to the sliding
+        // layers' 8 × 256: llama.cpp reports V 1024MiB vs K 256MiB at 32k.
+        let p = gemma4_12b();
+        let e = p.estimate(32768, ContextShape::single(512, false));
+        assert_eq!(e.full, 256 * MIB + 1024 * MIB);
+        assert_eq!(p.estimate(32768, ContextShape::single(512, true)).full, 512 * MIB);
+    }
+
+    #[test]
+    fn compute_buffer_is_the_larger_of_logits_and_kq() {
+        let p = gemma4_12b();
+        // llama.cpp at 32k reports 527MiB with flash attention and 1216MiB
+        // without; the difference is graph scratch.
+        assert_eq!(p.estimate(32768, ContextShape::single(512, true)).compute, 512 * MIB);
+        assert_eq!(p.estimate(32768, ContextShape::single(512, false)).compute, 1024 * MIB);
+        // A short context's KQ tile is smaller than the logits.
+        assert_eq!(p.estimate(4096, ContextShape::single(512, false)).compute, 512 * MIB);
     }
 
     #[test]
     fn checkpoints_copy_recurrent_state_and_the_window() {
         let gemma = gemma4_12b();
         // Measured ~320MB per Gemma sliding-window checkpoint.
-        assert_eq!(gemma.checkpoint_bytes(65536), 1024 * gemma.swa_bytes_per_cell);
+        assert_eq!(gemma.checkpoint_bytes(65536, true), 1024 * gemma.swa_bytes_per_cell(true));
         let qwen = qwen35(33, 4, 4096, 32);
-        assert_eq!(qwen.checkpoint_bytes(65536), qwen.recurrent_bytes_per_seq);
+        assert_eq!(qwen.checkpoint_bytes(65536, true), qwen.recurrent_bytes_per_seq);
         let shape = ContextShape { checkpoints: 3, ..ContextShape::single(512, true) };
         assert_eq!(qwen.estimate(8192, shape).checkpoints, 3 * qwen.recurrent_bytes_per_seq);
     }
@@ -603,8 +671,8 @@ mod tests {
     #[test]
     fn each_sequence_gets_its_own_window_and_state() {
         let gemma = gemma4_12b();
-        let shape = ContextShape { n_seq: 4, ..ContextShape::single(512, true) };
-        assert_eq!(gemma.estimate(4 * 8192, shape).swa, 4 * 1536 * gemma.swa_bytes_per_cell);
+        let shape = ContextShape { n_seq: 4, ..windowed(true) };
+        assert_eq!(gemma.estimate(4 * 8192, shape).swa, 4 * 1536 * gemma.swa_bytes_per_cell(true));
         let qwen = qwen35(25, 2, 2048, 16);
         assert_eq!(qwen.estimate(4 * 8192, shape).recurrent, 4 * qwen.recurrent_bytes_per_seq);
     }
@@ -612,12 +680,11 @@ mod tests {
     #[test]
     fn budget_inverts_the_estimate() {
         for p in [gemma4_12b(), qwen35(33, 4, 4096, 32)] {
-            for flash_attn in [true, false] {
-                let shape = ContextShape::single(512, flash_attn);
+            for shape in [windowed(true), windowed(false), ContextShape::single(512, false)] {
                 for n_ctx in [16384u64, 40960, 100_352] {
                     let budget = p.estimate(n_ctx, shape).total();
                     let got = p.ctx_for_budget(budget, shape, 0, u64::MAX);
-                    assert!(got <= n_ctx && got + 256 > n_ctx, "{} fa={flash_attn}: {n_ctx} -> {got}", p.arch);
+                    assert_eq!(got, n_ctx, "{} {shape:?}", p.arch);
                 }
             }
         }
@@ -626,11 +693,11 @@ mod tests {
     #[test]
     fn budget_respects_floor_ceiling_and_trained_length() {
         let p = gemma4_12b();
-        let shape = ContextShape::single(512, true);
+        let shape = windowed(true);
         assert_eq!(p.ctx_for_budget(0, shape, 4096, u64::MAX), 4096);
         assert_eq!(p.ctx_for_budget(100 * GIB, shape, 4096, 131072), 131072);
         assert_eq!(p.ctx_for_budget(100 * GIB, shape, 4096, u64::MAX), 262144);
-        let no_kv = KvProfile { full_bytes_per_token: 0, swa_bytes_per_cell: 0, n_swa: 0, context_length: None, ..p };
+        let no_kv = KvProfile { n_vocab: 0, context_length: None, ..KvProfile::default() };
         assert_eq!(no_kv.ctx_for_budget(GIB, shape, 0, 65536), 65536);
     }
 
@@ -639,7 +706,8 @@ mod tests {
         // 12GB spare: the 4B hybrid charges 32KiB/token, a dense 33-layer
         // model with the same heads would charge 4x that.
         let hybrid = qwen35(33, 4, 4096, 32);
-        let dense = KvProfile { full_bytes_per_token: 32 * 4 * 512 * 2, recurrent_bytes_per_seq: 0, ..hybrid.clone() };
+        let all_full = LayerGroup { layers: 32, k_bytes: 32 * 4 * 256 * 2, v_bytes: 32 * 4 * 256 * 2 };
+        let dense = KvProfile { full: all_full, recurrent_bytes_per_seq: 0, ..hybrid.clone() };
         let shape = ContextShape::single(512, true);
         let wide = hybrid.ctx_for_budget(12 * GIB, shape, 0, u64::MAX);
         let narrow = dense.ctx_for_budget(12 * GIB, shape, 0, u64::MAX);
@@ -688,12 +756,49 @@ mod tests {
                 p.count(LayerKind::Swa),
                 p.count(LayerKind::Recurrent),
                 p.count(LayerKind::NoKv),
-                p.full_bytes_per_token,
-                p.swa_bytes_per_cell,
+                p.full_bytes_per_token(true),
+                p.swa_bytes_per_cell(true),
                 p.n_swa,
                 p.recurrent_bytes_per_seq,
                 p.n_vocab,
             );
+        }
+    }
+
+    /// Prints each model's estimate next to llama.cpp's own memory
+    /// breakdown for the same context, simulated with `no_alloc` so nothing
+    /// is allocated. `SLP_KV_N_CTX` sets the context (default 32768).
+    #[test]
+    #[ignore = "simulates llama.cpp allocations for the models under $SLP_KV_MODELS_DIR"]
+    fn compare_with_llama_cpp_allocation() {
+        use std::num::NonZeroU32;
+
+        use llama_cpp_2::context::params::LlamaContextParams;
+        use llama_cpp_2::llama_backend::LlamaBackend;
+        use llama_cpp_2::model::LlamaModel;
+        use llama_cpp_2::model::params::LlamaModelParams;
+
+        let backend = LlamaBackend::init().unwrap();
+        let n_ctx: u32 = std::env::var("SLP_KV_N_CTX").ok().and_then(|v| v.parse().ok()).unwrap_or(32768);
+        for path in models_on_disk() {
+            let path = path.to_str().unwrap();
+            let profile = KvProfile::from_gguf(path).unwrap();
+            let params = LlamaModelParams::default().with_n_gpu_layers(u32::MAX).with_no_alloc(true);
+            let model = LlamaModel::load_from_file(&backend, path, &params).unwrap();
+            for flash_attn in [false, true] {
+                let cparams = LlamaContextParams::default()
+                    .with_n_ctx(NonZeroU32::new(n_ctx))
+                    .with_n_batch(1024)
+                    .with_n_ubatch(512)
+                    .with_flash_attention_policy(i32::from(flash_attn));
+                let ctx = model.new_context(&backend, cparams).unwrap();
+                eprintln!(
+                    "=== {} n_ctx={n_ctx} flash_attn={flash_attn}: estimated {}",
+                    path.rsplit('/').next().unwrap_or(path),
+                    profile.estimate(u64::from(n_ctx), ContextShape::single(512, flash_attn))
+                );
+                ctx.print_memory_breakdown();
+            }
         }
     }
 }
