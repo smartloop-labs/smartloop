@@ -62,6 +62,20 @@ pub fn llama_cpp_has_cuda_backend() -> bool {
         .any(|d| d.backend.eq_ignore_ascii_case("cuda"))
 }
 
+/// `(free, total)` memory in GiB of the discrete GPUs llama.cpp offloads to,
+/// summed (it splits a model's layers across them), as its backends report
+/// it: CUDA's free memory, Vulkan's memory budget.  `None` with no such GPU,
+/// or one that reports no memory.
+pub fn gpu_memory_gb() -> Option<(f64, f64)> {
+    let _ = llama::llama_backend();
+    let gib = 1024f64.powi(3);
+    let (free, total) = llama_cpp_2::list_llama_ggml_backend_devices()
+        .iter()
+        .filter(|d| matches!(d.device_type, llama_cpp_2::LlamaBackendDeviceType::Gpu))
+        .fold((0usize, 0usize), |(free, total), d| (free + d.memory_free, total + d.memory_total));
+    (total > 0).then(|| (free as f64 / gib, total as f64 / gib))
+}
+
 /// The binary the probe re-executes: `SLP_EXE`, else this executable.
 fn probe_executable() -> std::io::Result<std::path::PathBuf> {
     match std::env::var_os("SLP_EXE") {
@@ -273,6 +287,26 @@ pub struct LlmFactory;
 impl LlmFactory {
     /// Widest window an auto-sized Apple Silicon load is given on a machine
     /// with `total_mem_gb` of unified memory, however much is free.
+    /// The context window `free_gb` of memory holds for a model of
+    /// `model_gb` once its weights and 2GB of overhead are in: the KV cache
+    /// costs 0.75–2GB per 8k tokens by the model's size; capped at the
+    /// device's ceiling for `total_gb`, and never under `floor`.
+    pub fn ctx_for_memory(free_gb: f64, total_gb: f64, model_gb: f64, floor: usize) -> usize {
+        let available_for_kv = free_gb - model_gb - 2.0;
+        if available_for_kv <= 0.0 {
+            return floor;
+        }
+        let kv_per_8k = if model_gb < 3.0 {
+            0.75
+        } else if model_gb < 6.0 {
+            1.5
+        } else {
+            2.0
+        };
+        let estimated = ((available_for_kv / kv_per_8k) * 8192.0) as usize;
+        estimated.min(Self::auto_ctx_ceiling(total_gb)).max(floor)
+    }
+
     pub fn auto_ctx_ceiling(total_mem_gb: f64) -> usize {
         if total_mem_gb >= 32.0 {
             131072
@@ -650,22 +684,7 @@ impl LlmFactory {
             let (available_mem_gb, total_mem_gb) = crate::utils::device_utils::available_memory_gb();
 
             // Use available memory minus model size and a 2GB OS/app overhead.
-            let available_for_kv = available_mem_gb - model_size_gb - 2.0;
-
-            if available_for_kv > 0.0 {
-                let kv_per_8k = if model_size_gb < 3.0 {
-                    0.75
-                } else if model_size_gb < 6.0 {
-                    1.5
-                } else {
-                    2.0
-                };
-                let estimated_ctx = ((available_for_kv / kv_per_8k) * 8192.0) as i64;
-                let max_ctx = Self::auto_ctx_ceiling(total_mem_gb) as i64;
-                n_ctx = estimated_ctx.min(max_ctx).max(4096) as usize;
-            } else {
-                n_ctx = 4096;
-            }
+            n_ctx = Self::ctx_for_memory(available_mem_gb, total_mem_gb, model_size_gb, 4096);
 
             tracing::info!(
                 target: LOG_TARGET,
@@ -673,15 +692,28 @@ impl LlmFactory {
                 llama_config.n_gpu_layers
             );
         } else if llama::llama_supports_gpu_offload() {
-            // GPU offload via the Vulkan (or other) llama.cpp backend.  VRAM is
-            // not queryable, so keep the full offload with the default
-            // context; the probe below degrades to reduced-context / CPU if it
-            // doesn't fit.
-            tracing::info!(
-                target: LOG_TARGET,
-                "GPU offload backend available (VRAM managed by the backend) — using n_ctx={n_ctx}, n_gpu_layers={}",
-                llama_config.n_gpu_layers
-            );
+            // GPU offload via the CUDA or Vulkan llama.cpp backend: the
+            // context is sized from the free VRAM its devices report, as
+            // Apple Silicon's is from unified memory, never under the
+            // default.  A fixed 8192 left a 27B model on a 40GB GPU unable
+            // to hold one file and its tool calls.  VRAM not reported, the
+            // default stays; the probe below degrades to reduced-context /
+            // CPU if it doesn't fit.
+            match gpu_memory_gb() {
+                Some((free_gb, total_gb)) => {
+                    n_ctx = Self::ctx_for_memory(free_gb, total_gb, model_size_gb, n_ctx);
+                    tracing::info!(
+                        target: LOG_TARGET,
+                        "GPU: {total_gb:.0}GB total, {free_gb:.1}GB free, {model_size_gb:.1}GB model — using n_ctx={n_ctx}, n_gpu_layers={}",
+                        llama_config.n_gpu_layers
+                    );
+                }
+                None => tracing::info!(
+                    target: LOG_TARGET,
+                    "GPU offload backend available (VRAM not reported) — using n_ctx={n_ctx}, n_gpu_layers={}",
+                    llama_config.n_gpu_layers
+                ),
+            }
         } else {
             // No GPU available — CPU only.
             llama_config.n_gpu_layers = 0;
