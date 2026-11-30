@@ -270,7 +270,7 @@ impl Llama {
         let params = LlamaContextParams::default()
             .with_n_ctx(NonZeroU32::new(n_ctx))
             .with_n_batch(n_batch)
-            .with_n_ubatch(n_batch.min(512))
+            .with_n_ubatch(n_batch.min(super::MAX_N_UBATCH as u32))
             .with_n_seq_max(slots as u32)
             .with_n_threads(self.params.n_threads.max(1) as i32)
             .with_n_threads_batch(n_threads_batch as i32);

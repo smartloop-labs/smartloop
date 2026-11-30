@@ -20,6 +20,7 @@ use crate::config::app_settings::AppSettings;
 use crate::model::spec::MODEL_SPECS;
 use crate::llms::llama::{self, ChatHandler, ChatHandlerRequest, Llama, LlamaModel, LlamaParams};
 use crate::llms::gguf_header::GgufHeader;
+use crate::llms::kv_profile::{ContextShape, KvProfile};
 use crate::llms::llama_cpp::LlamaCpp;
 use crate::types::ModelCapability;
 use crate::utils::device_utils::get_device_config;
@@ -29,6 +30,11 @@ pub const PROBE_SUBCOMMAND: &str = "__probe-model";
 
 /// Seconds before a probe load is treated as a crash.
 pub const PROBE_TIMEOUT_SECS: u64 = 120;
+
+/// Memory left to the OS and the app when sizing a context.
+const CTX_HEADROOM_GB: f64 = 2.0;
+
+const GIB: f64 = 1024.0 * 1024.0 * 1024.0;
 
 /// Logger name of the factory.
 const LOG_TARGET: &str = "smartloop.llms.llm_factory";
@@ -199,28 +205,30 @@ impl Default for LlamaInstanceOptions {
 pub struct LlmFactory;
 
 impl LlmFactory {
-    /// Widest window an auto-sized Apple Silicon load is given on a machine
-    /// with `total_mem_gb` of unified memory, however much is free.
-    /// The context window `free_gb` of memory holds for a model of
-    /// `model_gb` once its weights and 2GB of overhead are in: the KV cache
-    /// costs 0.75–2GB per 8k tokens by the model's size; capped at the
-    /// device's ceiling for `total_gb`, and never under `floor`.
-    pub fn ctx_for_memory(free_gb: f64, total_gb: f64, model_gb: f64, floor: usize) -> usize {
-        let available_for_kv = free_gb - model_gb - 2.0;
-        if available_for_kv <= 0.0 {
+    /// The context window `free_gb` of memory holds once a model's
+    /// `model_gb` of weights and the OS/app headroom are in, costed from the
+    /// model's KV profile for a context of `shape`. Capped at the device's
+    /// ceiling for `total_gb` and the trained length, never under `floor`;
+    /// a model with no profile keeps the floor.
+    pub fn ctx_for_memory(
+        free_gb: f64,
+        total_gb: f64,
+        model_gb: f64,
+        profile: Option<&KvProfile>,
+        shape: ContextShape,
+        floor: usize,
+    ) -> usize {
+        let Some(profile) = profile else {
             return floor;
-        }
-        let kv_per_8k = if model_gb < 3.0 {
-            0.75
-        } else if model_gb < 6.0 {
-            1.5
-        } else {
-            2.0
         };
-        let estimated = ((available_for_kv / kv_per_8k) * 8192.0) as usize;
-        estimated.min(Self::auto_ctx_ceiling(total_gb)).max(floor)
+        let budget_gb = (free_gb - model_gb - CTX_HEADROOM_GB).max(0.0);
+        let budget = (budget_gb * GIB) as u64;
+        let ceiling = Self::auto_ctx_ceiling(total_gb) as u64;
+        profile.ctx_for_budget(budget, shape, floor as u64, ceiling) as usize
     }
 
+    /// Widest window an auto-sized load is given on a machine with
+    /// `total_mem_gb` of memory, however much is free.
     pub fn auto_ctx_ceiling(total_mem_gb: f64) -> usize {
         if total_mem_gb >= 32.0 {
             131072
@@ -592,6 +600,19 @@ impl LlmFactory {
         // Calculate optimal context size based on available memory.
         let mut n_ctx: usize = 8192; // Default context size
 
+        // Flash attention: vision loads on CUDA only. Without it the image
+        // encode allocates a fixed ~6GB compute buffer that crashes the
+        // native clip code on a tight CUDA GPU; flash_attn brings the
+        // per-page peak to ~3GB.  On Metal and Vulkan flash_attn is
+        // unsupported and makes the load fail, so gate on llama.cpp's
+        // compiled backend.
+        let flash_attn = chat_handler.is_some() && llama_cpp_has_cuda_backend();
+        let kv_profile = KvProfile::from_gguf(path);
+        if kv_profile.is_none() {
+            tracing::warn!(target: LOG_TARGET, "No KV profile in the GGUF header of {path}; keeping the default context");
+        }
+        let ctx_shape = ContextShape::single(llama::MAX_N_UBATCH as u32, flash_attn);
+
         // Adjust GPU layers and context based on available memory.  VRAM is not
         // probed: GPU offload is decided by llama.cpp and device memory is
         // managed by the backend, so discrete-GPU boxes keep full offload with
@@ -602,8 +623,14 @@ impl LlmFactory {
             // Metal handles GPU offloading via n_gpu_layers=-1 (already set).
             let (available_mem_gb, total_mem_gb) = crate::utils::device_utils::available_memory_gb();
 
-            // Use available memory minus model size and a 2GB OS/app overhead.
-            n_ctx = Self::ctx_for_memory(available_mem_gb, total_mem_gb, model_size_gb, 4096);
+            n_ctx = Self::ctx_for_memory(
+                available_mem_gb,
+                total_mem_gb,
+                model_size_gb,
+                kv_profile.as_ref(),
+                ctx_shape,
+                4096,
+            );
 
             tracing::info!(
                 target: LOG_TARGET,
@@ -620,7 +647,14 @@ impl LlmFactory {
             // CPU if it doesn't fit.
             match gpu_memory_gb() {
                 Some((free_gb, total_gb)) => {
-                    n_ctx = Self::ctx_for_memory(free_gb, total_gb, model_size_gb, n_ctx);
+                    n_ctx = Self::ctx_for_memory(
+                        free_gb,
+                        total_gb,
+                        model_size_gb,
+                        kv_profile.as_ref(),
+                        ctx_shape,
+                        n_ctx,
+                    );
                     tracing::info!(
                         target: LOG_TARGET,
                         "GPU: {total_gb:.0}GB total, {free_gb:.1}GB free, {model_size_gb:.1}GB model — using n_ctx={n_ctx}, n_gpu_layers={}",
@@ -663,7 +697,7 @@ impl LlmFactory {
             verbose: llama_config.verbose,
             n_parallel: llama_config.n_parallel as usize,
             lora_path: None,
-            flash_attn: false,
+            flash_attn,
             chat_format: None,
         };
 
@@ -673,15 +707,6 @@ impl LlmFactory {
         }
 
         if chat_handler.is_some() {
-            // Flash attention — VISION LOAD, CUDA ONLY.  Without it the image
-            // encode allocates a fixed ~6GB compute buffer that crashes the
-            // native clip code on a tight CUDA GPU; flash_attn brings the
-            // per-page peak to ~3GB.  On Metal and Vulkan flash_attn is
-            // unsupported and makes the load fail, so gate on llama.cpp's
-            // compiled backend.
-            if llama_cpp_has_cuda_backend() {
-                config.flash_attn = true;
-            }
             tracing::info!(
                 target: LOG_TARGET,
                 "Loading vision model with mmproj: {} (flash_attn={})",

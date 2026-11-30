@@ -410,6 +410,10 @@ pub fn llama_supports_gpu_offload() -> bool {
     llama_backend().supports_gpu_offload()
 }
 
+/// Largest physical batch (`n_ubatch`) a context is given; the compute
+/// buffer scales with it.
+pub const MAX_N_UBATCH: usize = 512;
+
 /// `LLAMA_DEFAULT_SEED`.
 const LLAMA_DEFAULT_SEED: u32 = 0xFFFF_FFFF;
 
@@ -561,7 +565,7 @@ impl Llama {
 
         let n_ctx_req = if params.n_ctx == 0 { model.n_ctx_train() as usize } else { params.n_ctx };
         let n_batch = params.n_batch.min(n_ctx_req).max(1);
-        let n_ubatch = n_batch.min(512);
+        let n_ubatch = n_batch.min(MAX_N_UBATCH);
         let n_threads_batch = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1);
         let n_threads = if params.n_threads == 0 { (n_threads_batch / 2).max(1) } else { params.n_threads };
 
