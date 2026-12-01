@@ -8,9 +8,10 @@
 //! calls what it needs, sees each result and goes on.  Nothing routes the
 //! question to a connection ahead of it.
 //!
-//! They are offered only when their definitions fit the model (see
-//! [`budget`]); a turn they don't fit, or whose model calls no tools, is
-//! planned and run by the orchestrator, as before.
+//! Their definitions are shortened until they fit the answering model's
+//! window (see [`budget`] and [`offered`]); only a turn whose model calls no
+//! tools, or that they don't fit even shortened, is planned and run by the
+//! orchestrator, as before.
 //!
 //! This module owns no transport: it names the tools, finds the one a call
 //! means, and words what came back.
@@ -86,18 +87,144 @@ pub fn offered(agent: &MCPAgent, servers: &[MCPServer], reserved: &[String], bud
         }
         names[at] = name;
     }
-    let size: usize = tools.iter().map(|t| t.to_string().chars().count()).sum();
-    if size > budget {
-        tracing::info!(
-            target: "smartloop.agents.connection_tools",
-            "[connections] {} tool definition(s) need {} chars, over the {} this model has room for: left to the planner",
-            tools.len(),
-            size,
-            budget
-        );
-        return None;
+    // Shortened until they fit: the model decides when to call a connection,
+    // as it decides when to search the web or the documents, so it keeps its
+    // tools at a size its window takes rather than losing them to the planner.
+    let full = size(&tools);
+    let mut last = full;
+    for fit in [Fit::Whole, Fit::Brief, Fit::Bare] {
+        let shaped: Vec<Value> = tools.iter().map(|tool| shorten(tool, fit)).collect();
+        last = size(&shaped);
+        if last <= budget {
+            if fit != Fit::Whole {
+                tracing::info!(
+                    target: "smartloop.agents.connection_tools",
+                    "[connections] {} tool definition(s) shortened ({fit:?}) from {full} to {last} chars to fit the {budget} this model has room for",
+                    shaped.len(),
+                );
+            }
+            return Some(Offered { tools: shaped, names, entries });
+        }
     }
-    Some(Offered { tools, names, entries })
+    tracing::info!(
+        target: "smartloop.agents.connection_tools",
+        "[connections] {} tool definition(s) need {last} chars even shortened, over the {budget} this model has room for: left to the planner",
+        tools.len(),
+    );
+    None
+}
+
+/// How much of a definition is kept to fit the window.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Fit {
+    /// As the server describes it.
+    Whole,
+    /// The description cut to its gist, and an optional argument's
+    /// description dropped: its name and type are what a call needs.
+    Brief,
+    /// The gist only, and only the required arguments: the tool applies its
+    /// own defaults to the rest.
+    Bare,
+}
+
+/// The longest description a [`Fit::Brief`] tool keeps.
+const BRIEF_DESCRIPTION: usize = 200;
+/// The longest description a [`Fit::Bare`] tool keeps.
+const BARE_DESCRIPTION: usize = 100;
+/// The longest description a required argument keeps when shortened.
+const BRIEF_ARGUMENT: usize = 80;
+
+fn size(tools: &[Value]) -> usize {
+    tools.iter().map(|t| t.to_string().chars().count()).sum()
+}
+
+/// `tool` with as much of its definition as `fit` keeps.
+fn shorten(tool: &Value, fit: Fit) -> Value {
+    let mut tool = tool.clone();
+    if fit == Fit::Whole {
+        return tool;
+    }
+    let limit = if fit == Fit::Bare { BARE_DESCRIPTION } else { BRIEF_DESCRIPTION };
+    if let Some(Value::String(description)) = tool.pointer_mut("/function/description") {
+        *description = MCPAgent::trim(description, limit);
+    }
+    let Some(Value::Object(parameters)) = tool.pointer_mut("/function/parameters") else {
+        return tool;
+    };
+    let required: Vec<String> = parameters
+        .get("required")
+        .and_then(Value::as_array)
+        .map(|names| names.iter().filter_map(Value::as_str).map(str::to_string).collect())
+        .unwrap_or_default();
+    if let Some(Value::Object(properties)) = parameters.get_mut("properties") {
+        if fit == Fit::Bare {
+            properties.retain(|name, _| required.contains(name));
+        }
+        for (name, property) in properties.iter_mut() {
+            let Value::Object(property) = property else { continue };
+            if !required.contains(name) {
+                property.remove("description");
+            } else if let Some(Value::String(description)) = property.get_mut("description") {
+                *description = MCPAgent::trim(description, BRIEF_ARGUMENT);
+            }
+        }
+    }
+    tool
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn save_issue() -> Value {
+        json!({
+            "type": "function",
+            "function": {
+                "name": "save_issue",
+                "description": format!("[Linear] Create or update an issue. {}", "Long guidance. ".repeat(60)),
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "title": {"type": "string", "description": "The issue's title. ".repeat(20)},
+                        "team": {"type": "string", "description": "Team name or key"},
+                        "assignee": {"type": "string", "description": "Who to assign it to. ".repeat(10)},
+                    },
+                    "required": ["title", "team"],
+                },
+            },
+        })
+    }
+
+    #[test]
+    fn whole_keeps_the_definition() {
+        assert_eq!(shorten(&save_issue(), Fit::Whole), save_issue());
+    }
+
+    #[test]
+    fn brief_trims_descriptions_and_keeps_every_argument() {
+        let tool = shorten(&save_issue(), Fit::Brief);
+        let function = &tool["function"];
+        assert!(function["description"].as_str().unwrap().chars().count() <= BRIEF_DESCRIPTION + 1);
+        let properties = function["parameters"]["properties"].as_object().unwrap();
+        assert_eq!(properties.len(), 3);
+        assert!(properties["title"]["description"].as_str().unwrap().chars().count() <= BRIEF_ARGUMENT + 1);
+        assert_eq!(properties["team"]["description"], "Team name or key");
+        assert!(properties["assignee"].get("description").is_none());
+        assert_eq!(properties["assignee"]["type"], "string");
+        assert!(size(&[tool.clone()]) < size(&[save_issue()]));
+    }
+
+    #[test]
+    fn bare_keeps_only_the_required_arguments() {
+        let tool = shorten(&save_issue(), Fit::Bare);
+        let properties = tool["function"]["parameters"]["properties"].as_object().unwrap();
+        let mut kept: Vec<&str> = properties.keys().map(String::as_str).collect();
+        kept.sort();
+        assert_eq!(kept, ["team", "title"]);
+        assert_eq!(tool["function"]["parameters"]["required"], json!(["title", "team"]));
+        assert!(size(&[tool]) < size(&[shorten(&save_issue(), Fit::Brief)]));
+    }
 }
 
 /// What the system prompt says of the connections' tools when `count` of

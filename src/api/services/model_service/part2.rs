@@ -2875,7 +2875,11 @@ impl ModelService {
             return None;
         }
         let agent = crate::agents::mcp::mcp_agent::MCPAgent::new(Arc::new(TransportOnlyLLM::new()));
-        let budget = connection_tools::budget(self.get_max_context_tokens());
+        // Sized by the model they are offered to, the answer tier's: the
+        // resident model's window says nothing of a cloud model's, and a
+        // small (or unloaded) one left a 200k-token model 4000 characters.
+        let budget =
+            connection_tools::budget(self.get_response_max_context_tokens(Some(crate::types::ANSWER_TIER)));
         Some((connection_tools::offered(&agent, &servers, reserved, budget)?, servers))
     }
 
