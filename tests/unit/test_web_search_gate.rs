@@ -501,15 +501,14 @@ mod hosted_status_cache {
 
     #[test]
     #[serial]
-    fn test_signed_out_short_circuits_without_a_request() {
+    fn test_signed_out_still_asks_the_endpoint() {
         let _reset = Reset::new();
+        let calls = Arc::new(Mutex::new(0));
         signed_in(false);
+        client(Arc::new(|| Ok(true)), Some(calls.clone()));
 
-        providers::set_platform_client_factory(Some(Arc::new(|| -> Box<dyn WebSearchClient> {
-            panic!("must not call the endpoint without a token")
-        })));
-
-        assert!(!providers::hosted_search_available(None));
+        assert!(providers::hosted_search_available(None), "search is open to anonymous callers");
+        assert_eq!(*calls.lock(), 1);
     }
 
     /// A health check that cannot complete says nothing about whether search
@@ -603,16 +602,12 @@ mod hosted_search_provider {
 
     #[test]
     #[serial]
-    fn test_no_credentials_raises() {
+    fn test_signed_out_still_searches() {
         let _reset = Reset::new();
         signed_in(false);
+        client(Arc::new(|_q: &str, _c: usize| Ok(vec!["http://a".to_string()])));
 
-        providers::set_platform_client_factory(Some(Arc::new(|| -> Box<dyn WebSearchClient> {
-            panic!("must not call the endpoint without credentials")
-        })));
-
-        let err = HostedSearchProvider::new().search("bikes", 5).unwrap_err();
-        assert!(matches!(err, SearchProviderError::NoSearchCredentials(_)), "{err:?}");
+        assert_eq!(HostedSearchProvider::new().search("bikes", 5).unwrap(), vec!["http://a"]);
     }
 
     #[test]
