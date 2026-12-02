@@ -9,8 +9,8 @@
 //! request, and replaces one of these by sending a tool of the same name,
 //! which it then runs itself.
 //!
-//! `web_search` asks Smartloop's hosted `/v1/websearch` for links (signed in,
-//! within the month's allowance) through [`WebSearchAgent`], then reads the
+//! `web_search` asks Smartloop's hosted `/v1/websearch` for links (signed in
+//! or not) through [`WebSearchAgent`], then reads the
 //! top pages as markdown.  `web_fetch` reads one page the model already has
 //! the URL of, through [`FetchAgent`] (HTML or PDF to markdown).
 //!
@@ -255,13 +255,8 @@ pub fn search(query: &str, said: impl Fn(&str) + Send + Sync + 'static) -> Strin
     let progress: ProgressCallback = Arc::new(move |_, _, message| said(message));
     let links = match agent.fetch_links(query, CANDIDATES) {
         Ok(links) => links,
-        Err(SearchProviderError::NoSearchCredentials(_)) => {
-            return "Web search isn't available: not signed in to Smartloop. Go on without it.".to_string();
-        }
         Err(SearchProviderError::SearchAuthError(_)) => {
-            return "Web search isn't available for this account, or this month's searches are used up. Go on \
-                    without it."
-                .to_string();
+            return "Web search isn't available right now. Go on without it.".to_string();
         }
         Err(e) => return format!("The web search failed ({e}). Go on without it, or try another query."),
     };

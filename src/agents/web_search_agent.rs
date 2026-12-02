@@ -321,10 +321,6 @@ impl WebSearchAgent {
                 );
                 return String::new();
             }
-            Err(SearchProviderError::NoSearchCredentials(_)) => {
-                tracing::info!(target: LOG_TARGET, "[web_search] no credentials available — skipping");
-                return String::new();
-            }
             Err(e) => {
                 tracing::warn!(target: LOG_TARGET, "[web_search] request failed, skipping: {}", e);
                 return String::new();
@@ -344,8 +340,7 @@ impl WebSearchAgent {
     /// Return result URLs for `query` from the hosted endpoint.
     ///
     /// Fails with `SearchAuthError` when the endpoint refuses the request (no
-    /// plan or no registered provider) and `NoSearchCredentials` when there is
-    /// no Smartloop token to call it with.
+    /// plan or no registered provider).
     pub fn fetch_links(&self, query: &str, count: usize) -> Result<Vec<String>, SearchProviderError> {
         let provider = providers::resolve_provider();
         tracing::info!(

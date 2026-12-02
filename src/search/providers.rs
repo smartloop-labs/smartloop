@@ -129,9 +129,6 @@ pub enum SearchProviderError {
     /// searching.
     #[error("{0}")]
     SearchAuthError(String),
-    /// No Smartloop credentials available to call the endpoint.
-    #[error("{0}")]
-    NoSearchCredentials(String),
     /// Any other failure from the platform call (Python let the client's
     /// `ConnectionError` propagate unchanged).
     #[error(transparent)]
@@ -180,12 +177,6 @@ impl HostedSearchProvider {
 
     /// Return up to `count` (clamped to 1..=20) result URLs for `query`.
     pub fn search(&self, query: &str, count: usize) -> Result<Vec<String>, SearchProviderError> {
-        if !has_credentials() {
-            return Err(SearchProviderError::NoSearchCredentials(
-                "no Smartloop credentials available to call the hosted endpoint".to_string(),
-            ));
-        }
-
         let links = match platform_client().web_search(query, count.clamp(1, 20)) {
             Ok(links) => links,
             Err(WebSearchCallError::Permission(msg)) => return Err(SearchProviderError::SearchAuthError(msg)),
@@ -209,8 +200,8 @@ pub fn resolve_provider() -> HostedSearchProvider {
 
 /// Whether the hosted endpoint would actually serve a search.
 ///
-/// Asks `GET /v1/websearch/status`, which answers for the whole account:
-/// signed in, with searches left this month.  Checking it up front means the
+/// Asks `GET /v1/websearch/status`, signed in or not: the endpoint serves
+/// anonymous callers too.  Checking it up front means the
 /// orchestrator skips the search step outright rather than running the query
 /// normalizer, calling the endpoint and discarding a 403.  The answer is cached
 /// for `ttl` seconds ([`STATUS_TTL_SECONDS`] when `None`).
@@ -235,11 +226,6 @@ pub fn hosted_search_available(ttl: Option<f64>) -> bool {
                 return enabled;
             }
         }
-    }
-
-    if !has_credentials() {
-        *STATUS_CACHE.lock() = Some((now, false));
-        return false;
     }
 
     let enabled = match platform_client().web_search_status() {
