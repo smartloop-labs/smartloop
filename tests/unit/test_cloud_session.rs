@@ -288,6 +288,29 @@ fn test_provider_failures_read_as_plain_messages() {
     assert_eq!(describe_provider_failure(404, "", "m"), "m isn't available on your current plan.");
     assert_eq!(describe_provider_failure(400, r#"{"error":{"message":"prompt too long"}}"#, "m"), "prompt too long");
     assert_eq!(describe_provider_failure(503, "", "m"), "m did not answer (HTTP 503).");
+    assert_eq!(describe_provider_failure(401, ACTIVATION_REQUIRED, "m"), "m is unavailable right now. Try another model.");
+}
+
+const ACTIVATION_REQUIRED: &str = r#"{"error":{"message":"Model 'kimi-k2' needs Respan credits.","type":"authentication_error","param":null,"code":"activation_required"}}"#;
+
+/// Respan refuses a model its workspace has no credits for with `401
+/// activation_required`, even for a new key.  That is not the key's fault:
+/// it fails at once, without waiting or minting a replacement.
+#[tokio::test]
+#[serial]
+async fn test_a_model_needing_activation_fails_without_retry_or_replacement() {
+    let (platform, provider) = (MockServer::start().await, MockServer::start().await);
+    let minted = mount_sessions(&platform, &provider, &["sk-new", "sk-other"]).await;
+    Mock::given(method("POST"))
+        .and(path("/api/v1/chat/completions"))
+        .respond_with(ResponseTemplate::new(401).set_body_string(ACTIVATION_REQUIRED))
+        .mount(&provider)
+        .await;
+
+    let (llm, _b) = direct_llm(&platform, "kimi-k2");
+    assert_eq!(drain(Arc::new(llm)).await.unwrap_err(), "kimi-k2 is unavailable right now. Try another model.");
+    assert_eq!(minted.load(Ordering::SeqCst), 1, "no replacement session was minted");
+    assert_eq!(provider.received_requests().await.unwrap().len(), 1, "the refusal was not retried");
 }
 
 /// Cloud models come from two providers: each model's session comes from
