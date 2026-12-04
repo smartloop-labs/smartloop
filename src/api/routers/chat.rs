@@ -30,11 +30,13 @@ use tokio::task::JoinHandle;
 use crate::agents::orchestration::skill_processor::SkillProcessor;
 use crate::agents::document_tools;
 use crate::agents::connection_tools;
+use crate::agents::context_tools;
 use crate::agents::image_tools;
 use crate::agents::web_tools;
 use crate::api::model::{
     ChatCompletionChunk, ChatCompletionRequest, ChatCompletionResponse, ChatMessage,
     ChatStatusChunk, Choice, ChunkChoice, Citation, CitationSource, DeltaContent, Usage,
+    TaskSummaryRequest,
 };
 use crate::api::model::chat::{ChatStatus, Role};
 use crate::api::services::{get_api_client, get_model_service, ModelService};
@@ -162,6 +164,17 @@ pub trait ChatService: Send + Sync {
     /// `ModelService.image_context_for_round`: what an attached image says,
     /// for a tool round that skips orchestration.
     fn image_context_for_round(&self, _user_message: &str, _images: &[ImageAttachment]) -> Option<String> {
+        None
+    }
+    /// `ModelService.read_image`: what a vision model reads in `images`,
+    /// asked `question`, for the `image_read` tool (see [`context_tools`]).
+    /// `None` when no vision model can read them.
+    fn read_image(&self, _question: &str, _images: &[ImageAttachment]) -> Option<String> {
+        None
+    }
+    /// What `image_read` read from `images` earlier in the turn, kept for
+    /// the client's tool rounds, which don't carry the framework's.
+    fn cached_image_reading(&self, _images: &[ImageAttachment]) -> Option<String> {
         None
     }
     /// `ModelService.orchestrate`.
@@ -319,6 +332,12 @@ impl ChatService for ModelService {
     }
     fn image_context_for_round(&self, user_message: &str, images: &[ImageAttachment]) -> Option<String> {
         ModelService::image_context_for_round(self, user_message, images)
+    }
+    fn read_image(&self, question: &str, images: &[ImageAttachment]) -> Option<String> {
+        ModelService::read_image(self, question, images)
+    }
+    fn cached_image_reading(&self, images: &[ImageAttachment]) -> Option<String> {
+        ModelService::cached_image_reading(self, images)
     }
     fn summarize_history(&self, transcript: &str) -> Option<String> {
         ModelService::summarize_history(self, transcript)
@@ -2461,6 +2480,61 @@ pub fn compact_tool_rounds(mut rounds: Vec<Value>, model_service: &dyn ChatServi
     rounds
 }
 
+/// What a turn holds that `image_read` and `summarize` work on.
+pub struct ContextToolTurn {
+    /// The images attached to the user's message.
+    pub images: Vec<ImageAttachment>,
+    /// The user's message: what an image is read for when no question is
+    /// given.
+    pub user_message: String,
+    /// The conversation compaction trimmed, as a transcript.
+    pub history: Option<String>,
+    /// The client's task record.
+    pub task: Option<TaskSummaryRequest>,
+    /// What the model has said this turn: the task's latest reply, which
+    /// gives the files the client writes once it ends.
+    pub said: String,
+}
+
+/// Run `image_read` or `summarize` (`name`) with the model's `arguments`
+/// over `turn`: what goes back to the model, and a task's summary for the
+/// client.  Blocking (a model call).
+pub fn run_context_tool(
+    svc: &dyn ChatService,
+    name: &str,
+    arguments: &str,
+    turn: ContextToolTurn,
+) -> (String, Option<String>) {
+    if name == context_tools::IMAGE_READ {
+        let question = context_tools::question(arguments, &turn.user_message);
+        return (context_tools::image_result(svc.read_image(&question, &turn.images)), None);
+    }
+    let source = match context_tools::source(arguments) {
+        Ok(source) => source,
+        Err(e) => return (e, None),
+    };
+    match source {
+        context_tools::Source::History => {
+            let summary = turn.history.as_deref().and_then(|h| svc.summarize_history(h));
+            (context_tools::summary_result(source, summary.as_deref()), None)
+        }
+        context_tools::Source::Task => {
+            let Some(mut task) = turn.task else {
+                return ("Error: this turn has no task to summarize.".to_string(), None);
+            };
+            if !turn.said.trim().is_empty() {
+                task.reply = turn.said;
+            }
+            let record = context_tools::task_record(&task);
+            let summary = svc
+                .summarize_task(&record)
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty());
+            (context_tools::summary_result(source, summary.as_deref()), summary)
+        }
+    }
+}
+
 /// Most of the dropped transcript handed to the summarizer, in characters.
 /// A long session can drop far more than a small local model can read; the
 /// opening (what was asked) and the most recent part (what was being done)
@@ -2501,8 +2575,37 @@ pub fn compact_turn(
     context_tokens: usize,
     window: usize,
 ) -> (Vec<ChatMessage>, Vec<Value>) {
+    let (messages, rounds, _) =
+        compact_turn_with(messages, rounds, model_service, reserved_tokens, context_tokens, window, false);
+    (messages, rounds)
+}
+
+/// [`compact_turn`] for a model that can call `summarize` (see
+/// [`context_tools`]): the dropped turns are not summarized here, which
+/// held every long turn up for a model call, but left as a note that the
+/// tool can sum them up.  The third value is their transcript, for the tool.
+pub fn compact_turn_deferred(
+    messages: Vec<ChatMessage>,
+    rounds: Vec<Value>,
+    model_service: &dyn ChatService,
+    reserved_tokens: usize,
+    context_tokens: usize,
+    window: usize,
+) -> (Vec<ChatMessage>, Vec<Value>, Option<String>) {
+    compact_turn_with(messages, rounds, model_service, reserved_tokens, context_tokens, window, true)
+}
+
+fn compact_turn_with(
+    messages: Vec<ChatMessage>,
+    rounds: Vec<Value>,
+    model_service: &dyn ChatService,
+    reserved_tokens: usize,
+    context_tokens: usize,
+    window: usize,
+    deferred: bool,
+) -> (Vec<ChatMessage>, Vec<Value>, Option<String>) {
     if window == 0 {
-        return (messages, rounds);
+        return (messages, rounds, None);
     }
     let budget = window.saturating_sub(reserved_tokens + context_tokens);
     let message_tokens = model_service.count_tokens(&joined_content(&messages));
@@ -2531,6 +2634,17 @@ pub fn compact_turn(
             .collect::<Vec<_>>()
             .join("\n\n");
         let transcript = summary_input(&transcript);
+        if deferred {
+            let first = &mut messages[0];
+            let content = first.content.clone().unwrap_or_default();
+            first.content = Some(format!("{content}\n\n{}", context_tools::trimmed_note(dropped.len())));
+            tracing::info!(
+                target: LOG_TARGET,
+                "[compact] {} dropped message(s) left to the summarize tool",
+                dropped.len()
+            );
+            return (messages, rounds, Some(transcript));
+        }
         if let Some(summary) = model_service.summarize_history(&transcript).filter(|s| !s.trim().is_empty()) {
             let first = &mut messages[0];
             let content = first.content.clone().unwrap_or_default();
@@ -2543,7 +2657,7 @@ pub fn compact_turn(
             );
         }
     }
-    (messages, rounds)
+    (messages, rounds, None)
 }
 
 /// Prepend already-loaded conversation `history` to the request messages.
@@ -3093,19 +3207,37 @@ fn stream_chunks_inner(
         // The user's connections, to a model that calls tools: it reaches for
         // Linear as it reaches for a search.  Any other model has them
         // planned over and called for it, by the orchestrator.
-        let connection_tools = {
+        let answer_takes_tools = {
             let check = svc.model_client();
-            if run_blocking(move || takes_client_tools(&*check, Some(ANSWER_TIER))).await {
-                svc.connection_tools()
-            } else {
-                Vec::new()
-            }
+            run_blocking(move || takes_client_tools(&*check, Some(ANSWER_TIER))).await
         };
+        let connection_tools = if answer_takes_tools { svc.connection_tools() } else { Vec::new() };
         let connections_as_tools = !connection_tools.is_empty();
         framework_tools.extend(connection_tools);
-        let (turn_tools, framework_tool_names) =
+        // Image attachments on the current turn.  A model that calls tools
+        // reads them when it needs to, with `image_read` (see
+        // `context_tools`); any other model has them read for it by the
+        // orchestrator, before it answers.
+        let image_attachments: Vec<ImageAttachment> = match request
+            .messages
+            .iter()
+            .rev()
+            .find(|m| m.role == Role::User)
+        {
+            Some(cur) if has_items(&cur.attachments) => {
+                svc.get_asset_images(cur.attachments.as_deref().unwrap_or_default())
+            }
+            _ => Vec::new(),
+        };
+        let images_as_tool = answer_takes_tools && !image_attachments.is_empty();
+        if images_as_tool {
+            framework_tools.push(context_tools::image_read_tool(image_attachments.len()));
+        }
+        let (turn_tools, mut framework_tool_names) =
             web_tools::offered(client_tools.as_deref().unwrap_or_default(), framework_tools);
-        let turn_tools = Some(turn_tools).filter(|t| !t.is_empty());
+        // A client that runs its own `image_read` has the image read by it.
+        let images_as_tool = images_as_tool && framework_tool_names.iter().any(|n| n == context_tools::IMAGE_READ);
+        let mut turn_tools = Some(turn_tools).filter(|t| !t.is_empty());
         let continuing = !tool_rounds.is_empty();
 
         // Load the session's recent history ONCE and share it between the
@@ -3184,20 +3316,6 @@ fn stream_chunks_inner(
         let _answering = crate::tasks::turn_gate::begin_turn();
         timing::mark("answering");
 
-        // Image attachments on the current turn are handed to the orchestrator
-        // so a vision-capable model reads the pixels + the user's own question,
-        // instead of a pre-processed text transcription.
-        let image_attachments: Vec<ImageAttachment> = match request
-            .messages
-            .iter()
-            .rev()
-            .find(|m| m.role == Role::User)
-        {
-            Some(cur) if has_items(&cur.attachments) => {
-                svc.get_asset_images(cur.attachments.as_deref().unwrap_or_default())
-            }
-            _ => Vec::new(),
-        };
 
         let mut last_user_msg = last_user_content(&messages);
 
@@ -3275,7 +3393,11 @@ fn stream_chunks_inner(
         // usually text-only, so it gets the image as text on every round —
         // the reading the first round made — or it loses the request it is
         // carrying out and starts exploring from scratch.
-        if continuing && !image_attachments.is_empty() {
+        // With `image_read` on offer, the reading it made on an earlier round
+        // is carried, if it was made; the model can call it again if not.
+        if continuing && images_as_tool {
+            orchestrator_context = svc.cached_image_reading(&image_attachments).map(|r| context_tools::image_result(Some(r)));
+        } else if continuing && !image_attachments.is_empty() {
             let round_svc = svc.clone();
             let round_msg = last_user_msg.clone().unwrap_or_default();
             let round_images = image_attachments.clone();
@@ -3312,7 +3434,7 @@ fn stream_chunks_inner(
                 cwd: request_cwd(&request, &*svc),
                 conversation_history: conversation_history.clone(),
                 has_attachments,
-                images: image_attachments.clone(),
+                images: if images_as_tool { Vec::new() } else { image_attachments.clone() },
                 progress_callback: Some(progress),
                 cancelled: Some(cancelled.clone()),
                 requested_skill: requested_skill.clone(),
@@ -3462,7 +3584,7 @@ fn stream_chunks_inner(
                     // longer carry the attachment) can still reference what the
                     // image contained.
                     let typed = session_user_msg.clone().unwrap_or_default();
-                    let user_record = if image_attachments.is_empty() {
+                    let user_record = if image_attachments.is_empty() || images_as_tool {
                         typed
                     } else {
                         format!("{typed}\n\n[Attached image — description]:\n{context}")
@@ -3498,7 +3620,7 @@ fn stream_chunks_inner(
         // handed them is: on the answer tier, which is the model the tools
         // were checked against.
         let response_capability =
-            if documents_as_tool || connections_as_tools {
+            if documents_as_tool || connections_as_tools || images_as_tool {
                 Some(ANSWER_TIER)
             } else {
                 routed_response_tier(&orchestrator_context, classified_coding, routed_capability.as_deref())
@@ -3583,17 +3705,58 @@ fn stream_chunks_inner(
         // whole prompt, so a long session is trimmed to a working budget well
         // inside the model's window.  Off the async workers: a summary of
         // dropped turns is a model call.
+        // Whether the response model takes the tools is known before the
+        // prompt is: one that does is left what it can sum up itself.
+        let (tools_eligible, tools_label) = match &turn_tools {
+            Some(_) => {
+                let check = svc.model_client();
+                run_blocking(move || {
+                    let label = check.model_label(response_capability).unwrap_or_default();
+                    (takes_client_tools(&*check, response_capability), label)
+                })
+                .await
+            }
+            None => (false, String::new()),
+        };
+        let trimmed_history: Option<String>;
         {
             let compact_svc = svc.clone();
             let window = compaction_window(max_ctx, AppSettings::new().history_compact_tokens);
             let turn_messages = std::mem::take(&mut messages);
             let turn_rounds = std::mem::take(&mut tool_rounds);
             let compacting = timing::timer("chat.compact");
-            (messages, tool_rounds) = run_blocking(move || {
-                compact_turn(turn_messages, turn_rounds, &*compact_svc, 2048, context_tokens, window)
+            (messages, tool_rounds, trimmed_history) = run_blocking(move || {
+                if tools_eligible {
+                    compact_turn_deferred(turn_messages, turn_rounds, &*compact_svc, 2048, context_tokens, window)
+                } else {
+                    let (m, r) = compact_turn(turn_messages, turn_rounds, &*compact_svc, 2048, context_tokens, window);
+                    (m, r, None)
+                }
             })
             .await;
             drop(compacting);
+        }
+        // `summarize`, over what this turn has to sum up: the conversation
+        // compaction trimmed, and the client's task.
+        if tools_eligible {
+            let mut sources = Vec::new();
+            if trimmed_history.is_some() {
+                sources.push(context_tools::Source::History);
+            }
+            if request.task.is_some() {
+                sources.push(context_tools::Source::Task);
+            }
+            let replaced = client_tools
+                .as_deref()
+                .unwrap_or_default()
+                .iter()
+                .any(|t| web_tools::tool_name(t) == context_tools::SUMMARIZE);
+            if !sources.is_empty() && !replaced
+                && let Some(tools) = turn_tools.as_mut()
+            {
+                tools.push(context_tools::summarize_tool(&sources));
+                framework_tool_names.push(context_tools::SUMMARIZE.to_string());
+            }
         }
 
         let prompt = format_messages_to_prompt(
@@ -3630,12 +3793,7 @@ fn stream_chunks_inner(
         // and the client falls back to its text protocol.
         if let Some(tools) = turn_tools.clone() {
             let client = svc.model_client();
-            let check = client.clone();
-            let (eligible, label) = run_blocking(move || {
-                let label = check.model_label(response_capability).unwrap_or_default();
-                (takes_client_tools(&*check, response_capability), label)
-            })
-            .await;
+            let (eligible, label) = (tools_eligible, tools_label.clone());
             tracing::info!(
                 target: LOG_TARGET,
                 "[tools] {} tool(s), {} the framework's, round {} → {}",
@@ -3996,21 +4154,41 @@ fn stream_chunks_inner(
                         let tool_svc = svc.clone();
                         let tool_name = name.clone();
                         let tools_timer = timing::timer("chat.framework_tool");
+                        // `image_read` and `summarize` work on what the turn
+                        // carries, so they are run with it; the rest by name.
+                        let turn = ContextToolTurn {
+                            images: image_attachments.clone(),
+                            user_message: last_user_msg.clone().unwrap_or_default(),
+                            history: trimmed_history.clone(),
+                            task: request.task.clone(),
+                            said: said.clone(),
+                        };
                         let job = tokio::task::spawn_blocking(bind(move || {
-                            tool_svc.run_framework_tool_cited(
+                            if context_tools::is_context_tool(&tool_name) {
+                                drop(said_tx);
+                                let (result, summary) = run_context_tool(&*tool_svc, &tool_name, &arguments, turn);
+                                return (result, Vec::new(), summary);
+                            }
+                            let (result, found) = tool_svc.run_framework_tool_cited(
                                 &tool_name,
                                 &arguments,
                                 Box::new(move |message: &str| {
                                     let _ = said_tx.send(message.to_string());
                                 }),
-                            )
+                            );
+                            (result, found, None)
                         }));
                         while let Some(message) = said_rx.recv().await {
                             yield status_event("tools", "processing", &message);
                         }
                         let result = match job.await {
-                            Ok((result, found)) => {
+                            Ok((result, found, summary)) => {
                                 merge_citations(&mut tool_citations, found);
+                                // A task's summary goes to the client now,
+                                // which shows it once the task settles.
+                                if let Some(summary) = summary {
+                                    yield format!("data: {}\n\n", py_json_dumps(&context_tools::summary_event(&summary)));
+                                }
                                 web_tools::clip_for(&name, result, result_chars)
                             }
                             Err(e) => {
