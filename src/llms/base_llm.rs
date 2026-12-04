@@ -14,6 +14,7 @@ use std::sync::atomic::AtomicBool;
 use once_cell::sync::Lazy;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 
 use crate::constants::SYSTEM_PROMPT;
 
@@ -47,11 +48,76 @@ impl ChatMessage {
     }
 }
 
-/// LangChain `GenerationChunk`: one piece of streamed text.
+/// What one model call used, the same for every model behind [`BaseLLM`]:
+/// token counts and the model's catalog name.  It never names the provider
+/// that served a cloud model or what that provider charged.
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq, Eq)]
+pub struct LlmUsage {
+    /// The model as the catalog names it.
+    pub model: String,
+    /// Prompt tokens, including those read from a cache.
+    pub prompt_tokens: u64,
+    pub completion_tokens: u64,
+    /// Prompt tokens served from a cache: a local model's reused KV prefix,
+    /// or a provider's prompt cache.
+    pub cache_read_tokens: u64,
+    /// Prompt tokens written to a provider's prompt cache.
+    pub cache_creation_tokens: u64,
+}
+
+impl LlmUsage {
+    /// Usage from an OpenAI-style `usage` object, as llama.cpp and the cloud
+    /// providers report it, for `model`.  Only token counts are read.
+    pub fn from_openai(model: &str, usage: &Value) -> Self {
+        let count = |pointers: &[&str]| {
+            pointers.iter().find_map(|p| usage.pointer(p).and_then(Value::as_u64)).unwrap_or(0)
+        };
+        Self {
+            model: model.to_string(),
+            prompt_tokens: count(&["/prompt_tokens", "/input_tokens"]),
+            completion_tokens: count(&["/completion_tokens", "/output_tokens"]),
+            cache_read_tokens: count(&[
+                "/prompt_tokens_details/cached_tokens",
+                "/input_tokens_details/cached_tokens",
+                "/cache_read_input_tokens",
+            ]),
+            cache_creation_tokens: count(&[
+                "/prompt_tokens_details/cache_write_tokens",
+                "/prompt_tokens_details/cache_creation_tokens",
+                "/cache_creation_input_tokens",
+            ]),
+        }
+    }
+
+    /// Fold another call's usage into this one; the model is the latest's.
+    pub fn add(&mut self, other: &LlmUsage) {
+        if !other.model.is_empty() {
+            self.model.clone_from(&other.model);
+        }
+        self.prompt_tokens += other.prompt_tokens;
+        self.completion_tokens += other.completion_tokens;
+        self.cache_read_tokens += other.cache_read_tokens;
+        self.cache_creation_tokens += other.cache_creation_tokens;
+    }
+}
+
+/// LangChain `GenerationChunk`: one piece of streamed text.  A stream's last
+/// chunk carries the call's [`LlmUsage`], with whatever text remains (possibly
+/// none).
 #[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq, Eq)]
 pub struct GenerationChunk {
     pub text: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub usage: Option<LlmUsage>,
 }
+
+impl GenerationChunk {
+    /// A chunk of text.
+    pub fn text(text: impl Into<String>) -> Self {
+        Self { text: text.into(), usage: None }
+    }
+}
+
 
 /// The per-call keyword arguments `_call`/`_stream` read (`**kwargs`).
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, Default, PartialEq, Eq)]
@@ -171,6 +237,10 @@ pub trait BaseLLM: Send + Sync {
     fn call(&self, prompt: &str, stop: Option<&[String]>, options: CallOptions) -> anyhow::Result<String>;
 
     /// LangChain `_stream` / `stream`: stream the LLM on the given prompt.
+    ///
+    /// A stream that completes ends with a chunk carrying its [`LlmUsage`];
+    /// every implementation that can count reports one, so callers read
+    /// usage the same way whichever model answered.
     fn stream<'a>(&'a self, prompt: &str, options: CallOptions) -> GenerationStream<'a>;
 
     /// Invoke the LLM once.  Never fails: an error is returned as

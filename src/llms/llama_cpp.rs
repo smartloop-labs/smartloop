@@ -15,7 +15,8 @@ use serde_json::{Map, Value};
 
 use crate::constants::OPENING_TOKENS;
 use crate::llms::base_llm::{
-    BaseLLM, BatchPrompt, CallOptions, CancelEvent, ChatMessage, GenerationChunk, GenerationStream, clean_reply,
+    BaseLLM, BatchPrompt, CallOptions, CancelEvent, ChatMessage, GenerationChunk, GenerationStream, LlmUsage,
+    clean_reply,
 };
 use crate::llms::llama::batch::capture_prompt;
 use crate::llms::thinking::{ThinkingFilter, strip_thinking};
@@ -680,6 +681,8 @@ struct LlamaCppStream<'a> {
     start_time: f64,
     first_token_at: Option<f64>,
     opening_at: Option<f64>,
+    /// The token counts the completion's last chunk reported.
+    usage: Option<LlmUsage>,
     finished: bool,
     // Declared last so it is released after the chunk iterator.
     _guard: ReentrantMutexGuard<'a, ()>,
@@ -718,7 +721,11 @@ impl LlamaCppStream<'_> {
                 )
             );
         }
-        if tail.is_empty() { None } else { Some(GenerationChunk { text: tail }) }
+        match self.usage.take() {
+            Some(usage) => Some(GenerationChunk { text: tail, usage: Some(usage) }),
+            None if tail.is_empty() => None,
+            None => Some(GenerationChunk::text(tail)),
+        }
     }
 }
 
@@ -731,7 +738,7 @@ impl Iterator for LlamaCppStream<'_> {
         }
         if let Some(failure) = self.failure.take() {
             self.finished = true;
-            return Some(GenerationChunk { text: failure });
+            return Some(GenerationChunk::text(failure));
         }
         loop {
             let chunk = match self.chunks.as_mut() {
@@ -745,6 +752,9 @@ impl Iterator for LlamaCppStream<'_> {
             if self.llm.is_cancelled() {
                 return self.finish();
             }
+            if let Some(usage) = chunk.get("usage").filter(|u| u.is_object()) {
+                self.usage = Some(LlmUsage::from_openai(&self.llm.model_label(), usage));
+            }
 
             self.chunk_count += 1;
             if self.first_token_at.is_none() {
@@ -757,7 +767,7 @@ impl Iterator for LlamaCppStream<'_> {
             // Only yield non-empty text chunks.
             let visible = if text.is_empty() { String::new() } else { self.thinking.feed(&text) };
             if !visible.is_empty() {
-                return Some(GenerationChunk { text: visible });
+                return Some(GenerationChunk::text(visible));
             }
         }
     }
@@ -913,6 +923,7 @@ impl BaseLLM for LlamaCpp {
                 start_time: time_now(),
                 first_token_at: None,
                 opening_at: None,
+                usage: None,
                 finished: false,
                 _guard: guard,
             });
@@ -960,6 +971,7 @@ impl BaseLLM for LlamaCpp {
             start_time: time_now(),
             first_token_at: None,
             opening_at: None,
+            usage: None,
             finished: false,
             _guard: guard,
         })

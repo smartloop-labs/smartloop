@@ -31,7 +31,9 @@ use parking_lot::RwLock;
 use serde_json::{json, Value};
 
 use crate::config::app_settings::AppSettings;
-use crate::llms::base_llm::{BaseLLM, CallOptions, CancelEvent, ChatMessage, GenerationChunk, GenerationStream};
+use crate::llms::base_llm::{
+    BaseLLM, CallOptions, CancelEvent, ChatMessage, GenerationChunk, GenerationStream, LlmUsage,
+};
 use crate::llms::cloud_session::{self, SessionModel};
 use crate::llms::thinking::{strip_thinking, ThinkingFilter};
 use crate::llms::tool_calls::{openai_messages, parse_tool_calls, render_tool_calls, split_messages, split_tools, NativeToolCall};
@@ -637,10 +639,12 @@ impl BaseLLM for CloudLLM {
         // `<think>` block, withheld the way a local model's is.
         let mut thinking = ThinkingFilter::new();
         // What the stream still holds once it has ended — the filter's tail,
-        // then the calls it made — as one last chunk.
+        // then the calls it made — as one last chunk, with the call's usage.
+        // Only token counts leave this type: the provider's model id and any
+        // cost it reports stay here.
         let model_name = self.model_name.clone();
-        let calls_chunk = move |thinking: &mut ThinkingFilter,
-                                    calls: &mut std::collections::BTreeMap<u64, (Option<String>, String, String)>| {
+        let calls_text = move |thinking: &mut ThinkingFilter,
+                                   calls: &mut std::collections::BTreeMap<u64, (Option<String>, String, String)>| {
             if thinking.unterminated() {
                 tracing::warn!(
                     target: LOG_TARGET,
@@ -649,7 +653,7 @@ impl BaseLLM for CloudLLM {
             }
             let tail = thinking.flush();
             if calls.is_empty() {
-                return (!tail.is_empty()).then_some(GenerationChunk { text: tail });
+                return tail;
             }
             let made: Vec<NativeToolCall> = std::mem::take(calls)
                 .into_values()
@@ -661,9 +665,13 @@ impl BaseLLM for CloudLLM {
                 })
                 .collect();
             if made.is_empty() {
-                return (!tail.is_empty()).then_some(GenerationChunk { text: tail });
+                return tail;
             }
-            Some(GenerationChunk { text: format!("{tail}\n{}", render_tool_calls(&made)) })
+            format!("{tail}\n{}", render_tool_calls(&made))
+        };
+        let last_chunk = move |text: String, usage: Option<&Value>| {
+            let usage = usage.map(|u| LlmUsage::from_openai(&self.model_name, u));
+            (!text.is_empty() || usage.is_some()).then_some(GenerationChunk { text, usage })
         };
         Box::new(std::iter::from_fn(move || loop {
             if finished || self.is_cancelled() {
@@ -672,7 +680,7 @@ impl BaseLLM for CloudLLM {
             let Some(line) = lines.next() else {
                 timing.report(&self.model_name);
                 finished = true;
-                return calls_chunk(&mut thinking, &mut calls);
+                return last_chunk(calls_text(&mut thinking, &mut calls), timing.usage.as_ref());
             };
             let line = match line {
                 Ok(line) => line,
@@ -685,7 +693,7 @@ impl BaseLLM for CloudLLM {
             if data == "[DONE]" {
                 timing.report(&self.model_name);
                 finished = true;
-                return calls_chunk(&mut thinking, &mut calls);
+                return last_chunk(calls_text(&mut thinking, &mut calls), timing.usage.as_ref());
             }
             let Ok(chunk) = serde_json::from_str::<Value>(data) else { continue };
             for call in chunk.pointer("/choices/0/delta/tool_calls").and_then(Value::as_array).into_iter().flatten() {
@@ -728,7 +736,7 @@ impl BaseLLM for CloudLLM {
                     if visible.is_empty() {
                         continue;
                     }
-                    return Some(GenerationChunk { text: visible });
+                    return Some(GenerationChunk::text(visible));
                 }
                 Ok(None) => continue,
                 Err(message) => std::panic::panic_any(message),

@@ -178,7 +178,7 @@ impl BaseLLM for RemoteLLM {
                         done = true;
                         return None;
                     }
-                    Some(GenerationChunk { text })
+                    Some(GenerationChunk::text(text))
                 }
                 Some(Err(exc)) => {
                     tracing::error!(target: LOG_TARGET, "Remote LLM stream failed: {exc}");

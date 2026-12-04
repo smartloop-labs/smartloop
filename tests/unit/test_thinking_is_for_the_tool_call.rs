@@ -130,7 +130,7 @@ impl BaseLLM for RecordingLLM {
 
     fn stream<'a>(&'a self, _prompt: &str, options: CallOptions) -> GenerationStream<'a> {
         self.streamed.lock().push(options);
-        Box::new(self.chunks.clone().into_iter().map(|text| GenerationChunk { text }))
+        Box::new(self.chunks.clone().into_iter().map(|text| GenerationChunk::text(text)))
     }
 
     fn invoke(&self, _prompt: &str, max_tokens: Option<usize>, thinking: Option<bool>) -> String {

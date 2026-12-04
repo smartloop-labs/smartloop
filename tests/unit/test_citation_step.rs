@@ -93,7 +93,7 @@ type ChunkIter = Box<dyn Iterator<Item = anyhow::Result<GenerationChunk>> + Send
 type StreamFn = Arc<dyn Fn() -> ChunkIter + Send + Sync>;
 
 fn chunk(text: &str) -> anyhow::Result<GenerationChunk> {
-    Ok(GenerationChunk { text: text.to_string() })
+    Ok(GenerationChunk::text(text.to_string()))
 }
 
 /// A generator over fixed texts.

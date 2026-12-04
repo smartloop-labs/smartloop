@@ -31,7 +31,7 @@ impl BaseLLM for AlwaysOne {
         Ok("1".to_string())
     }
     fn stream<'a>(&'a self, _prompt: &str, _options: CallOptions) -> GenerationStream<'a> {
-        Box::new(std::iter::once(GenerationChunk { text: "1".to_string() }))
+        Box::new(std::iter::once(GenerationChunk::text("1".to_string())))
     }
     fn invoke(&self, _prompt: &str, _max_tokens: Option<usize>, _thinking: Option<bool>) -> String {
         "1".to_string()

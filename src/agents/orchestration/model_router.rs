@@ -784,7 +784,7 @@ pub(crate) mod test_llm {
         }
         fn stream<'a>(&'a self, prompt: &str, _o: CallOptions) -> GenerationStream<'a> {
             let text = self.invoke(prompt, None, None);
-            Box::new(std::iter::once(GenerationChunk { text }))
+            Box::new(std::iter::once(GenerationChunk::text(text)))
         }
         fn invoke(&self, prompt: &str, _max_tokens: Option<usize>, _thinking: Option<bool>) -> String {
             self.prompts.lock().push(prompt.to_string());

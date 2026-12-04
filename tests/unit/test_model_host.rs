@@ -511,8 +511,8 @@ impl LocalModelService for FakeService {
         ));
         Ok(Box::new(
             vec![
-                Ok(GenerationChunk { text: "a".into() }),
-                Ok(GenerationChunk { text: "b".into() }),
+                Ok(GenerationChunk::text("a")),
+                Ok(GenerationChunk::text("b")),
             ]
             .into_iter(),
         ))
