@@ -4028,6 +4028,14 @@ fn stream_chunks_inner(
                     if let Some(error) = failure {
                         tracing::error!(target: LOG_TARGET, "[tools] tools turn failed: {error}");
                         yield status_event("streaming", "error", &error);
+                        // What the turn's calls used before it failed is still
+                        // reported: the tokens were spent all the same.
+                        if let Some(usage) = round_usage.take() {
+                            turn_total.add(&usage);
+                        }
+                        if turn_total.prompt_tokens + turn_total.completion_tokens > 0 {
+                            yield usage_frame(&turn_total, svc.get_max_context_tokens());
+                        }
                         yield chunk_frame(&stream_model, content_delta(error), Some("stop"));
                         break;
                     }

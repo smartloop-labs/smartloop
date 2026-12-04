@@ -842,6 +842,35 @@ async fn test_a_turn_sums_usage_over_the_frameworks_rounds() {
 
 #[tokio::test]
 #[serial]
+async fn test_a_turn_that_fails_still_reports_what_it_used() {
+    publish_models();
+    let calls: Arc<Mutex<usize>> = Arc::default();
+    let svc = Arc::new(FakeChatService::with_stream(move |_prompt, _| {
+        let mut calls = calls.lock();
+        *calls += 1;
+        if *calls > 1 {
+            return Box::new(vec![Err(anyhow::anyhow!("The model stopped answering."))].into_iter());
+        }
+        let last = GenerationChunk { text: String::new(), usage: Some(call_usage()) };
+        Box::new(vec![Ok(chunk(SEARCH_CALL)), Ok(last)].into_iter())
+    }));
+    *svc.device.label.lock() = Some("ct-cloud".to_string());
+    *svc.device.native_tools.lock() = true;
+    *svc.framework_tools.lock() = web_tools::definitions();
+
+    let events = run(first_turn(), &svc).await;
+
+    assert!(statuses(&events).iter().any(|m| m.contains("stopped answering")));
+    let frames = usage_frames(&events);
+    assert_eq!(frames.len(), 1, "the round that ran is reported");
+    let (at, frame) = frames[0];
+    assert!(at < finish_at(&events));
+    assert_eq!(frame["prompt_tokens"], 100);
+    assert_eq!(frame["completion_tokens"], 20);
+}
+
+#[tokio::test]
+#[serial]
 async fn test_a_turn_whose_model_reports_no_usage_is_counted() {
     let (svc, _) = service("ct-large", true, "There are two entries.");
     let events = run(second_round(), &svc).await;
