@@ -887,7 +887,8 @@ fn test_the_groups_partition_the_category() {
     let sum = models["in_use"].as_u64().unwrap()
         + models["system"].as_u64().unwrap()
         + models["reclaimable"].as_u64().unwrap()
-        + models["overhead"].as_u64().unwrap();
+        + models["overhead"].as_u64().unwrap()
+        + models["speech"].as_u64().unwrap();
     assert_eq!(sum, models["bytes"].as_u64().unwrap());
 }
 
@@ -944,6 +945,22 @@ fn test_overhead_catches_what_has_no_row() {
     // The embedding GGUF lands as a loose file under embeddings/ rather than
     // in an <org>/<repo> tree, so it is inside the walked total and has no
     // item of its own.  Without overhead those bytes would go unexplained.
+    assert_eq!(models["overhead"], 40);
+}
+
+#[test]
+#[serial]
+fn test_downloaded_speech_models_are_their_own_figure() {
+    let env = env("test_downloaded_speech_models_are_their_own_figure");
+    let speech = Path::new(&env.models_dir).join("speech");
+    write(&speech.join("ggml-small-q5_1.bin"), &"s".repeat(70));
+    write(&speech.join("ggml-large-v3-turbo-q5_0.bin.part"), &"p".repeat(30));
+    let usage = env.usage();
+    let models = &usage["categories"]["models"];
+
+    // Loose files like the embedding GGUF, but the user's own choice, so
+    // they are named apart from the framework's overhead.
+    assert_eq!(models["speech"], 100);
     assert_eq!(models["overhead"], 40);
 }
 

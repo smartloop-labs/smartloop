@@ -1129,10 +1129,28 @@ impl SLPArtifactDownloader {
         }
     }
 
+    /// Build a downloader for system files that need no workspace handle
+    /// (the speech models, say).  It downloads only URLs it is handed, into
+    /// `models_dir`, and shares the disk reservations of every other download.
+    pub fn system(models_dir: PathBuf, logger: SharedLogger, cancel: Option<CancelToken>) -> Self {
+        Self::without_workspace(Some(models_dir), logger, cancel, Arc::clone(&DISK_RESERVATIONS))
+    }
+
     /// Construct without a workspace or network (the Python tests'
     /// `SLPArtifactDownloader.__new__` + attribute assignment).  Sources
     /// default to ones that error if used; HTTP defaults to reqwest.
     pub fn for_tests(models_dir: Option<PathBuf>, logger: SharedLogger, cancel: Option<CancelToken>) -> Self {
+        // Tests run side by side in one process; each starts with no other
+        // download's claims unless it shares a set on purpose.
+        Self::without_workspace(models_dir, logger, cancel, DiskReservations::new())
+    }
+
+    fn without_workspace(
+        models_dir: Option<PathBuf>,
+        logger: SharedLogger,
+        cancel: Option<CancelToken>,
+        reservations: Arc<DiskReservations>,
+    ) -> Self {
         Self {
             workspace: None,
             models_dir_override: models_dir,
@@ -1153,9 +1171,7 @@ impl SLPArtifactDownloader {
             min_split_override: Mutex::new(None),
             tuning: Mutex::new(None),
             free_space_override: Mutex::new(None),
-            // Tests run side by side in one process; each starts with no
-            // other download's claims unless it shares a set on purpose.
-            reservations: DiskReservations::new(),
+            reservations,
         }
     }
 
@@ -2368,6 +2384,12 @@ fn preallocate(dest: &Path, size: u64) -> std::io::Result<()> {
     let mut file = File::create(dest)?;
     file.seek(SeekFrom::Start(size - 1))?;
     file.write_all(&[0])
+}
+
+/// Remove what a download of `filename` into `local_dir` left behind: its
+/// `.part` file and resume journal.
+pub fn discard_partial_file(local_dir: &Path, filename: &str) -> std::io::Result<()> {
+    discard_part(&part_path(local_dir, filename))
 }
 
 /// Remove a `.part` and its journal.

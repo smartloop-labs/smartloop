@@ -25,11 +25,11 @@ fn sample_usage() -> Row {
         "kept": 700,
         "categories": {
             // The group subtotals partition the category: in_use + system +
-            // reclaimable + overhead == bytes.  Kept realistic so this sample
+            // reclaimable + speech + overhead == bytes.  Kept realistic so this sample
             // does not drift from what compute_usage actually returns.
             "models": {
                 "bytes": 800, "files": 4, "reclaimable": 300, "kept": 500, "items": [],
-                "in_use": 400, "system": 90, "overhead": 10,
+                "in_use": 400, "system": 80, "speech": 10, "overhead": 10,
             },
         },
     });

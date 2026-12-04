@@ -153,3 +153,215 @@ async fn test_status_says_speech_is_ready_when_it_is() {
     assert_eq!(response.json()["available"], true);
     assert_eq!(response.json()["model_ready"], true);
 }
+
+// ---------------------------------------------------------------------------
+// Speech models: listing, downloading, cancelling, removing.
+// ---------------------------------------------------------------------------
+
+use sha2::{Digest, Sha256};
+use smartloop::workspace::workspace::Workspace;
+use wiremock::matchers::{method, path};
+use wiremock::{Mock, MockServer, ResponseTemplate};
+
+use crate::shared::misc_isolation::IsolatedHome;
+
+/// A temp home with a saved workspace, which is where downloads are kept.
+fn speech_home() -> IsolatedHome {
+    let home = IsolatedHome::new();
+    Workspace::new("ws-speech").save().expect("save the workspace");
+    home
+}
+
+/// A model of `body`, under an id and file of its own so tests don't meet.
+fn fake_model(id: &str, body: &[u8]) -> &'static speech::SpeechModel {
+    Box::leak(Box::new(speech::SpeechModel {
+        id: Box::leak(id.to_string().into_boxed_str()),
+        label: "Fake",
+        file: Box::leak(format!("ggml-{id}.bin").into_boxed_str()),
+        bytes: body.len() as u64,
+        sha256: Box::leak(hex::encode(Sha256::digest(body)).into_boxed_str()),
+    }))
+}
+
+async fn serving(file: &str, body: Vec<u8>) -> MockServer {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path(format!("/{file}")))
+        .respond_with(ResponseTemplate::new(200).set_body_bytes(body))
+        .mount(&server)
+        .await;
+    server
+}
+
+#[tokio::test]
+#[serial]
+async fn test_a_download_is_kept_once_its_checksum_matches() {
+    let _home = speech_home();
+    let body = vec![7u8; 300_000];
+    let model = fake_model("dl-ok", &body);
+    let server = serving(model.file, body).await;
+    let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let url = format!("{}/{}", server.uri(), model.file);
+    let record = Arc::clone(&seen);
+    let path = tokio::task::spawn_blocking(move || {
+        speech::download_from(model, &[url], move |done, total| {
+            record.lock().unwrap().push((done, total))
+        })
+    })
+    .await
+    .unwrap()
+    .expect("downloads");
+    assert_eq!(std::fs::metadata(&path).unwrap().len(), 300_000);
+    assert_eq!(speech::local_model_path(model), Some(path.clone()));
+    assert_eq!(seen.lock().unwrap().last(), Some(&(300_000, 300_000)));
+    assert!(!path.with_file_name(format!("{}.part", model.file)).exists());
+}
+
+#[tokio::test]
+#[serial]
+async fn test_a_file_that_does_not_match_is_dropped_for_the_next_source() {
+    let _home = speech_home();
+    let body = vec![1u8; 4096];
+    let model = fake_model("dl-mirror", &body);
+    let bad = serving(model.file, vec![2u8; 4096]).await;
+    let good = serving(model.file, body).await;
+    let sources = [
+        format!("{}/{}", bad.uri(), model.file),
+        format!("{}/{}", good.uri(), model.file),
+    ];
+    let path = tokio::task::spawn_blocking(move || speech::download_from(model, &sources, |_, _| {}))
+        .await
+        .unwrap()
+        .expect("second source");
+    assert_eq!(std::fs::read(path).unwrap(), vec![1u8; 4096]);
+}
+
+#[tokio::test]
+#[serial]
+async fn test_no_source_with_the_right_file_is_no_model_and_leaves_nothing() {
+    let _home = speech_home();
+    let model = fake_model("dl-none", b"the real thing");
+    let bad = serving(model.file, b"something else".to_vec()).await;
+    let url = format!("{}/{}", bad.uri(), model.file);
+    let result = tokio::task::spawn_blocking(move || speech::download_from(model, &[url], |_, _| {}))
+        .await
+        .unwrap();
+    assert_eq!(result, Err(speech::SpeechError::NoModel));
+    let cached = speech::cached_path(model).expect("a workspace");
+    assert!(!cached.exists());
+    assert!(
+        !cached
+            .with_file_name(format!("{}.part", model.file))
+            .exists()
+    );
+}
+
+#[tokio::test]
+#[serial]
+async fn test_a_cancelled_download_stops_and_keeps_nothing() {
+    let _home = speech_home();
+    let body = vec![3u8; 2_000_000];
+    let model = fake_model("dl-cancel", &body);
+    let server = serving(model.file, body).await;
+    let url = format!("{}/{}", server.uri(), model.file);
+    let result = tokio::task::spawn_blocking(move || {
+        speech::download_from(model, &[url], |done, _| {
+            if done > 0 {
+                speech::cancel_download("dl-cancel");
+            }
+        })
+    })
+    .await
+    .unwrap();
+    assert_eq!(result, Err(speech::SpeechError::Cancelled));
+    assert!(!speech::is_downloading("dl-cancel"));
+    assert!(speech::local_model_path(model).is_none());
+}
+
+#[tokio::test]
+#[serial]
+async fn test_the_models_on_offer_are_listed_smallest_first() {
+    let _home = speech_home();
+    let response = get("/v1/audio/models").await;
+    assert_eq!(response.status_code(), 200);
+    let models = response.json();
+    let ids: Vec<&str> = models
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|m| m["id"].as_str().unwrap())
+        .collect();
+    assert_eq!(ids, ["base", "small", "large-v3-turbo"]);
+    assert_eq!(models[0]["default"], true);
+    assert_eq!(models[1]["default"], false);
+    assert_eq!(models[1]["downloaded"], false);
+    assert_eq!(models[1]["bytes"], 190_085_487);
+}
+
+async fn call(method: Method, uri: &str) -> (u16, Value) {
+    let request = Request::builder()
+        .method(method)
+        .uri(uri)
+        .body(Body::empty())
+        .unwrap();
+    let response = smartloop::api::app()
+        .oneshot(request)
+        .await
+        .expect("the app answers");
+    let status = response.status().as_u16();
+    let bytes = response.into_body().collect().await.unwrap().to_bytes();
+    (
+        status,
+        serde_json::from_slice(&bytes).unwrap_or(Value::Null),
+    )
+}
+
+#[tokio::test]
+#[serial]
+async fn test_an_unknown_model_is_not_found_everywhere() {
+    let _stand_in = StandIn::counting();
+    for (verb, uri) in [
+        (Method::GET, "/v1/audio/status?model=huge"),
+        (Method::POST, "/v1/audio/prepare?model=huge"),
+        (Method::POST, "/v1/audio/models/huge/download"),
+        (Method::DELETE, "/v1/audio/models/huge/download"),
+        (Method::DELETE, "/v1/audio/models/huge"),
+    ] {
+        let (status, body) = call(verb.clone(), uri).await;
+        assert_eq!(status, 404, "{verb} {uri}: {body}");
+    }
+}
+
+#[tokio::test]
+#[serial]
+async fn test_cancelling_what_is_not_downloading_says_so_and_removing_what_is_not_there_is_fine() {
+    let _home = speech_home();
+    let (status, body) = call(Method::DELETE, "/v1/audio/models/small/download").await;
+    assert_eq!(status, 404);
+    assert_eq!(body["detail"], "Small isn't downloading.");
+    let (status, body) = call(Method::DELETE, "/v1/audio/models/small").await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["downloaded"], false);
+}
+
+#[tokio::test]
+#[serial]
+async fn test_removing_a_downloaded_model_frees_it() {
+    let _home = speech_home();
+    let small = speech::find_model(Some("small")).unwrap();
+    let cached = speech::cached_path(small).expect("a workspace");
+    std::fs::create_dir_all(cached.parent().unwrap()).unwrap();
+    std::fs::write(&cached, b"pretend").unwrap();
+    let (status, _) = call(Method::DELETE, "/v1/audio/models/small").await;
+    assert_eq!(status, 200);
+    assert!(!cached.exists());
+}
+
+#[tokio::test]
+#[serial]
+async fn test_a_named_model_reaches_the_transcriber() {
+    let _stand_in = StandIn::counting();
+    let response = get("/v1/audio/status?model=small").await;
+    assert_eq!(response.status_code(), 200);
+    assert_eq!(response.json()["model_ready"], true);
+}

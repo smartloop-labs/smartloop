@@ -27,7 +27,8 @@ ARCHIVE_NAME := $(SERVER_PLATFORM)-$(SERVER_ARCH)-slp.tar.gz
 EMBED_GGUF_FILE ?= $(or $(SLP_EMBEDDING_GGUF_FILE),bge-m3-Q4_K_M.gguf)
 EMBED_GGUF_BASE_URL ?= $(or $(SLP_EMBEDDING_GGUF_BASE_URL),https://dl.smartloop.ai/embeddings)
 # The speech (Whisper) model is kept the same way, under speech/.
-# Defaults mirror the app's slp_speech_model_file / _base_url settings.
+# The file must be the default in speech::MODELS; the URL mirrors the
+# app's slp_speech_model_base_url setting.
 SPEECH_MODEL_FILE ?= $(or $(SLP_SPEECH_MODEL_FILE),ggml-base-q5_1.bin)
 SPEECH_MODEL_BASE_URL ?= $(or $(SLP_SPEECH_MODEL_BASE_URL),https://dl.smartloop.ai/speech)
 WIN_ARCHIVE_NAME := windows-amd64-slp.zip
