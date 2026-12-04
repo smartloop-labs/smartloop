@@ -14,15 +14,17 @@
 //! `/v1/audio/models` lists the ones on offer; a larger one is downloaded
 //! with progress, cancelled, or removed again there.
 //!
-//! Read-aloud models (Kokoro) are listed beside Whisper's with `kind`
-//! "speak" (`?kind=` filters), and are prepared, downloaded and removed by
-//! the same routes.
+//! `POST /v1/audio/speech` reads text aloud (Kokoro), in the shape of
+//! OpenAI's endpoint of the same name, answering with a WAV file.  Its models
+//! are listed beside Whisper's with `kind` "speak" (`?kind=` filters), and are
+//! prepared, downloaded and removed by the same routes.
 
 use std::time::{Duration, Instant};
 
 use axum::extract::multipart::MultipartRejection;
 use axum::extract::{DefaultBodyLimit, Multipart, Path, Query};
-use axum::response::Response;
+use axum::http::header;
+use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post};
 use axum::{Json, Router};
 use serde::{Deserialize, Serialize};
@@ -72,6 +74,19 @@ pub struct ModelsQuery {
     pub kind: Option<String>,
 }
 
+/// What to read aloud.
+#[derive(Debug, Clone, Deserialize, utoipa::ToSchema)]
+pub struct SpeechRequest {
+    /// The text, plain (no markdown).
+    pub input: String,
+    /// A model id of kind `speak`; the default when left out.
+    pub model: Option<String>,
+    /// A voice of that model; its default when left out.
+    pub voice: Option<String>,
+    /// 0.5 to 2; 1 when left out.
+    pub speed: Option<f32>,
+}
+
 /// A speech model on offer and where it stands on this machine.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, utoipa::ToSchema)]
 pub struct SpeechModelResponse {
@@ -109,6 +124,7 @@ impl From<ModelInfo> for SpeechModelResponse {
 pub fn router() -> Router {
     Router::new()
         .route("/v1/audio/transcriptions", post(create_transcription))
+        .route("/v1/audio/speech", post(create_speech))
         .route("/v1/audio/status", get(get_audio_status))
         .route("/v1/audio/prepare", post(prepare_audio))
         .route("/v1/audio/models", get(list_speech_models))
@@ -122,12 +138,12 @@ pub fn router() -> Router {
 
 fn failure(err: SpeechError) -> HTTPException {
     let status = match err {
-        SpeechError::BadAudio(_) => 400,
+        SpeechError::BadAudio(_) | SpeechError::BadText(_) => 400,
         SpeechError::UnknownModel(_) => 404,
         SpeechError::Conflict(_) => 409,
         SpeechError::Cancelled => 499,
         SpeechError::NotInstalled | SpeechError::NoModel => 503,
-        SpeechError::Failed(_) => {
+        SpeechError::Failed(_) | SpeechError::SpeakFailed(_) => {
             tracing::error!(target: LOGGER, "{err}");
             500
         }
@@ -159,6 +175,31 @@ pub async fn create_transcription(
     result
         .map(|text| Json(TranscriptionResponse { text }))
         .map_err(failure)
+}
+
+/// `POST /v1/audio/speech` — text read aloud.
+#[utoipa::path(
+    post,
+    path = "/v1/audio/speech",
+    tag = "audio",
+    summary = "Read text aloud",
+    description = "JSON with `input` (plain text) and optionally `model` (kind `speak`), `voice` and `speed`. Answers with a 16-bit mono WAV file at 24 kHz. The model is downloaded first if it isn't here. Runs on this machine.",
+    request_body = SpeechRequest,
+    responses((status = 200, description = "A WAV file", content_type = "audio/wav"), (status = 400, description = "Nothing to read, too long, or no such voice"), (status = 404, description = "No such model"), (status = 500, description = "Server error"), (status = 503, description = "Reading aloud is not available"))
+)]
+pub async fn create_speech(Json(request): Json<SpeechRequest>) -> Result<Response, HTTPException> {
+    let samples = run_blocking(move || {
+        speech::synthesize(
+            &request.input,
+            request.model.as_deref(),
+            request.voice.as_deref(),
+            request.speed.unwrap_or(1.0),
+        )
+    })
+    .await?
+    .map_err(failure)?;
+    let wav = speech::encode_wav(&samples, speech::VOICE_SAMPLE_RATE);
+    Ok(([(header::CONTENT_TYPE, "audio/wav")], wav).into_response())
 }
 
 /// `GET /v1/audio/status` — whether speech can be transcribed here.

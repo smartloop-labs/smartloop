@@ -44,6 +44,12 @@ const LOG_TARGET: &str = "smartloop.speech";
 /// What Whisper takes: mono samples at this rate.
 pub const SAMPLE_RATE: u32 = 16_000;
 
+/// What Kokoro reads aloud at.
+pub const VOICE_SAMPLE_RATE: u32 = 24_000;
+
+/// The longest text read aloud in one request, in characters.
+pub const MAX_TEXT_CHARS: usize = 20_000;
+
 /// Where a packaged build keeps the model, beside the executable.
 pub const BUNDLE_SUBDIR: &str = "speech";
 
@@ -65,6 +71,10 @@ pub enum SpeechError {
     NoModel,
     /// The audio isn't something this reads.
     BadAudio(String),
+    /// The text can't be read aloud; says why.
+    BadText(String),
+    /// Reading aloud failed.
+    SpeakFailed(String),
     /// The program failed.
     Failed(String),
     /// No model goes by this id.
@@ -85,7 +95,8 @@ impl std::fmt::Display for SpeechError {
                     "The speech model could not be downloaded. Check your connection and try again."
                 )
             }
-            SpeechError::BadAudio(why) => write!(f, "{why}"),
+            SpeechError::BadAudio(why) | SpeechError::BadText(why) => write!(f, "{why}"),
+            SpeechError::SpeakFailed(why) => write!(f, "The reply could not be read aloud: {why}"),
             SpeechError::Failed(why) => write!(f, "Speech could not be transcribed: {why}"),
             SpeechError::UnknownModel(id) => write!(f, "There is no speech model called {id}."),
             SpeechError::Conflict(why) => write!(f, "{why}"),
@@ -248,6 +259,8 @@ const KOKORO_SHARED: &[ModelFile] = &[
 
 pub const DEFAULT_MODEL: &str = "base";
 pub const DEFAULT_VOICE_MODEL: &str = "kokoro";
+/// The voice read with when none is named.
+pub const DEFAULT_VOICE: &str = "af_heart";
 
 /// The model for `id`; none or blank is the default speech-to-text model.
 pub fn find_model(id: Option<&str>) -> Result<&'static SpeechModel, SpeechError> {
@@ -283,6 +296,17 @@ static TRANSCRIBER: Lazy<Mutex<Option<Transcriber>>> = Lazy::new(|| Mutex::new(N
 /// Install (or clear with `None`) a stand-in for the program.
 pub fn set_transcriber(transcriber: Option<Transcriber>) {
     *TRANSCRIBER.lock() = transcriber;
+}
+
+/// Something that reads text aloud (test seam for the program): mono
+/// samples at [`VOICE_SAMPLE_RATE`].
+pub type Speaker = Arc<dyn Fn(&str) -> Result<Vec<f32>, SpeechError> + Send + Sync>;
+
+static SPEAKER: Lazy<Mutex<Option<Speaker>>> = Lazy::new(|| Mutex::new(None));
+
+/// Install (or clear with `None`) a stand-in for reading aloud.
+pub fn set_speaker(speaker: Option<Speaker>) {
+    *SPEAKER.lock() = speaker;
 }
 
 /// The running program and the two ends of its pipe.
@@ -640,7 +664,10 @@ pub struct Status {
 /// For the model `id` of either kind (the speech-to-text default when `None`).
 pub fn status(id: Option<&str>) -> Result<Status, SpeechError> {
     let model = find_model(id)?;
-    let stood_in = model.kind == Kind::Transcribe && TRANSCRIBER.lock().is_some();
+    let stood_in = match model.kind {
+        Kind::Transcribe => TRANSCRIBER.lock().is_some(),
+        Kind::Speak => SPEAKER.lock().is_some(),
+    };
     if stood_in {
         return Ok(Status {
             available: true,
@@ -759,6 +786,31 @@ fn ask(engine: &mut Engine, samples: &[f32]) -> Result<String, SpeechError> {
     reply_text(&reply)
 }
 
+/// Have the program read `text` with the voice in `style`: a line of JSON
+/// in, a line saying how many samples and then the samples out.
+fn ask_to_speak(engine: &mut Engine, text: &str, style: &Path, speed: f32) -> Result<Vec<f32>, SpeechError> {
+    let failed = |e: std::io::Error| SpeechError::SpeakFailed(e.to_string());
+    let request = serde_json::json!({"text": text, "style": style, "speed": speed});
+    writeln!(engine.input, "{request}").map_err(failed)?;
+    engine.input.flush().map_err(failed)?;
+    let reply = read_reply(&mut engine.output)?;
+    if let Some(why) = reply_error(&reply) {
+        return Err(SpeechError::SpeakFailed(why));
+    }
+    let count = reply
+        .get("samples")
+        .and_then(Value::as_u64)
+        .ok_or_else(|| SpeechError::SpeakFailed("slp-speech said nothing of the samples".into()))?
+        as usize;
+    let mut bytes = vec![0u8; count * 4];
+    engine.output.read_exact(&mut bytes).map_err(failed)?;
+    engine.used = Instant::now();
+    Ok(bytes
+        .chunks_exact(4)
+        .map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+        .collect())
+}
+
 /// Let go of either program once it has sat unused for [`KEEP_ALIVE`].
 fn reap_when_idle() {
     REAPER.call_once(|| {
@@ -821,7 +873,10 @@ fn with_engine<T>(
 /// first use.  Blocking.
 pub fn prepare(id: Option<&str>) -> Result<(), SpeechError> {
     let model = find_model(id)?;
-    let stood_in = model.kind == Kind::Transcribe && TRANSCRIBER.lock().is_some();
+    let stood_in = match model.kind {
+        Kind::Transcribe => TRANSCRIBER.lock().is_some(),
+        Kind::Speak => SPEAKER.lock().is_some(),
+    };
     if stood_in {
         return Ok(());
     }
@@ -849,6 +904,61 @@ pub fn transcribe(samples: &[f32], id: Option<&str>) -> Result<String, SpeechErr
     with_engine(model, |engine, _| ask(engine, samples))
 }
 
+/// `text` read aloud by the model `id` (the default voice model when `None`)
+/// in `voice` (its default when `None`), at `speed` (1 = normal): mono
+/// samples at [`VOICE_SAMPLE_RATE`].  Blocking.
+pub fn synthesize(
+    text: &str,
+    id: Option<&str>,
+    voice: Option<&str>,
+    speed: f32,
+) -> Result<Vec<f32>, SpeechError> {
+    let model = find_kind(id, Kind::Speak)?;
+    let text = text.trim();
+    if text.is_empty() {
+        return Err(SpeechError::BadText("There is nothing to read aloud.".into()));
+    }
+    if text.chars().count() > MAX_TEXT_CHARS {
+        return Err(SpeechError::BadText(format!(
+            "The text is longer than {MAX_TEXT_CHARS} characters."
+        )));
+    }
+    let voice = voice.map(str::trim).filter(|v| !v.is_empty()).unwrap_or(DEFAULT_VOICE);
+    let style_file = format!("kokoro-voices-{voice}.bin");
+    let Some(style_index) = model.files().iter().position(|f| f.file == style_file) else {
+        return Err(SpeechError::BadText(format!("There is no voice called {voice}.")));
+    };
+    let stand_in = SPEAKER.lock().clone();
+    if let Some(speaker) = stand_in {
+        return speaker(text);
+    }
+    let speed = if speed.is_finite() { speed.clamp(0.5, 2.0) } else { 1.0 };
+    with_engine(model, |engine, files| {
+        ask_to_speak(engine, text, &files[style_index], speed)
+    })
+}
+
+/// Mono samples as a 16-bit PCM WAV file.
+pub fn encode_wav(samples: &[f32], rate: u32) -> Vec<u8> {
+    let data_len = (samples.len() * 2) as u32;
+    let mut out = Vec::with_capacity(44 + data_len as usize);
+    out.extend_from_slice(b"RIFF");
+    out.extend_from_slice(&(36 + data_len).to_le_bytes());
+    out.extend_from_slice(b"WAVEfmt ");
+    out.extend_from_slice(&16u32.to_le_bytes());
+    out.extend_from_slice(&1u16.to_le_bytes()); // PCM
+    out.extend_from_slice(&1u16.to_le_bytes()); // mono
+    out.extend_from_slice(&rate.to_le_bytes());
+    out.extend_from_slice(&(rate * 2).to_le_bytes());
+    out.extend_from_slice(&2u16.to_le_bytes());
+    out.extend_from_slice(&16u16.to_le_bytes());
+    out.extend_from_slice(b"data");
+    out.extend_from_slice(&data_len.to_le_bytes());
+    for s in samples {
+        out.extend_from_slice(&((s.clamp(-1.0, 1.0) * 32767.0) as i16).to_le_bytes());
+    }
+    out
+}
 
 /// The samples of a WAV file, as Whisper takes them: mono at [`SAMPLE_RATE`].
 ///
@@ -1084,11 +1194,51 @@ mod tests {
     }
 
     #[test]
+    fn a_voice_model_is_not_one_to_transcribe_with_and_the_other_way_round() {
+        assert_eq!(
+            transcribe(&[0.0; 16], Some("kokoro")),
+            Err(SpeechError::UnknownModel("kokoro".into()))
+        );
+        assert_eq!(
+            synthesize("Hello.", Some("base"), None, 1.0),
+            Err(SpeechError::UnknownModel("base".into()))
+        );
+    }
+
+    #[test]
     fn kokoro_is_the_network_then_the_dictionaries_then_a_voice() {
         let kokoro = find_model(Some(DEFAULT_VOICE_MODEL)).unwrap();
         let files: Vec<_> = kokoro.files().iter().map(|f| f.file).collect();
         assert_eq!(files, ["kokoro-q8f16.onnx", "kokoro-us_gold.json", "kokoro-us_silver.json", "kokoro-voices-af_heart.bin"]);
     }
 
+    /// The real program reading aloud over the pipe: `SLP_SPEECH_BIN` and
+    /// `SLP_TEST_KOKORO_DIR` (holding Kokoro's four files) must be set.
+    #[test]
+    #[ignore = "needs slp-speech and Kokoro's files"]
+    fn the_program_reads_text_aloud_over_the_pipe() {
+        let program = program_path().expect("SLP_SPEECH_BIN");
+        let dir = PathBuf::from(std::env::var("SLP_TEST_KOKORO_DIR").expect("SLP_TEST_KOKORO_DIR"));
+        let kokoro = find_model(Some(DEFAULT_VOICE_MODEL)).unwrap();
+        let files: Vec<PathBuf> = kokoro.files().iter().map(|f| dir.join(f.file)).collect();
+        let mut engine = start(&program, &files[0], &program_args(kokoro, &files)).expect("starts");
+        let first = ask_to_speak(&mut engine, "Hello there. This is a test.", &files[3], 1.0).unwrap();
+        // Two sentences at 24 kHz: well over a second, well under ten.
+        assert!(first.len() > VOICE_SAMPLE_RATE as usize, "{}", first.len());
+        assert!(first.len() < 10 * VOICE_SAMPLE_RATE as usize, "{}", first.len());
+        // The pipe stays in step for the next request.
+        let second = ask_to_speak(&mut engine, "Again.", &files[3], 1.0).unwrap();
+        assert!(!second.is_empty() && second.len() < first.len());
+        // A bad voice is an error, and the program keeps going.
+        assert!(ask_to_speak(&mut engine, "Hi.", &dir.join("nope.bin"), 1.0).is_err());
+        assert!(!ask_to_speak(&mut engine, "Still here.", &files[3], 1.0).unwrap().is_empty());
+    }
 
+    #[test]
+    fn a_wav_written_reads_back() {
+        let samples = [0.0f32, 0.5, -0.5, 0.25];
+        let back = decode_wav(&encode_wav(&samples, SAMPLE_RATE)).unwrap();
+        assert_eq!(back.len(), samples.len());
+        assert!((back[1] - 0.5).abs() < 1e-3);
+    }
 }

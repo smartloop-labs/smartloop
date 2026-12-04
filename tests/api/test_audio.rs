@@ -386,3 +386,68 @@ async fn test_the_read_aloud_models_are_listed_by_their_kind() {
     assert_eq!(get("/v1/audio/models?kind=sing").await.status_code(), 400);
 }
 
+/// Clears the read-aloud stand-in when a test ends.
+struct SpeakerStandIn;
+
+impl SpeakerStandIn {
+    /// Answers with a tenth of a second of quiet per character.
+    fn quiet() -> Self {
+        speech::set_speaker(Some(Arc::new(|text: &str| {
+            Ok(vec![0.0; text.chars().count() * 2_400])
+        })));
+        SpeakerStandIn
+    }
+}
+
+impl Drop for SpeakerStandIn {
+    fn drop(&mut self) {
+        speech::set_speaker(None);
+    }
+}
+
+async fn speak(body: Value) -> (u16, Option<String>, Vec<u8>) {
+    let request = Request::builder()
+        .method(Method::POST)
+        .uri("/v1/audio/speech")
+        .header("content-type", "application/json")
+        .body(Body::from(body.to_string()))
+        .unwrap();
+    let response = smartloop::api::app()
+        .oneshot(request)
+        .await
+        .expect("the app answers");
+    let status = response.status().as_u16();
+    let kind = response
+        .headers()
+        .get("content-type")
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_string);
+    let bytes = response.into_body().collect().await.unwrap().to_bytes();
+    (status, kind, bytes.to_vec())
+}
+
+#[tokio::test]
+#[serial]
+async fn test_text_is_read_aloud_into_a_wav_file() {
+    let _stand_in = SpeakerStandIn::quiet();
+    let (status, kind, body) = speak(serde_json::json!({"input": "Hello."})).await;
+    assert_eq!(status, 200);
+    assert_eq!(kind.as_deref(), Some("audio/wav"));
+    assert_eq!(&body[..4], b"RIFF");
+    // Six characters at 24 kHz, 16-bit, after the 44-byte header.
+    assert_eq!(body.len(), 44 + 6 * 2_400 * 2);
+}
+
+#[tokio::test]
+#[serial]
+async fn test_what_cannot_be_read_aloud_says_why() {
+    let _stand_in = SpeakerStandIn::quiet();
+    let (status, _, _) = speak(serde_json::json!({"input": "   "})).await;
+    assert_eq!(status, 400);
+    let (status, _, _) = speak(serde_json::json!({"input": "Hi.", "voice": "nobody"})).await;
+    assert_eq!(status, 400);
+    let (status, _, _) = speak(serde_json::json!({"input": "Hi.", "model": "base"})).await;
+    assert_eq!(status, 404);
+    let (status, _, _) = speak(serde_json::json!({"input": "Hi.", "model": "huge"})).await;
+    assert_eq!(status, 404);
+}
