@@ -1,4 +1,4 @@
-//! Speech to text, one model, over a pipe.
+//! Speech to text, and text to speech, one model each, over a pipe.
 //!
 //! `slp-speech --model <ggml file>` loads the model, writes `{"ready":true}`
 //! and then answers requests until its input closes.  A request is a count of
@@ -8,8 +8,19 @@
 //!
 //! `--wav <file>` transcribes one 16 kHz mono 16-bit file instead and exits:
 //! for measuring, and for checking a build by hand.
+//!
+//! `slp-speech --voice <kokoro onnx> --dict <us_gold> --dict <us_silver>`
+//! reads aloud instead (see [`voice`]).  It writes `{"ready":true}` too; a
+//! request is one line of JSON, `{"text":…,"style":<voice file>,"speed":1.0}`,
+//! and the answer is a line `{"samples":N,"ms":…}` followed by N samples (f32,
+//! little endian, mono, 24 kHz), or `{"error":…}`.  `--say <text> --style
+//! <voice file> --out <wav>` reads one text into a file and exits.
 
-use std::io::{self, BufWriter, Read, Write};
+mod g2p;
+mod voice;
+
+use std::io::{self, BufRead, BufWriter, Read, Write};
+use std::path::Path;
 use std::time::Instant;
 
 use whisper_rs::{
@@ -20,19 +31,40 @@ use whisper_rs::{
 /// the caller settles a sentence long before that.
 const MAX_SAMPLES: usize = 16_000 * 120;
 
+/// The longest text one request may carry, in bytes.
+const MAX_TEXT: usize = 64 * 1024;
+
 fn main() {
     let mut model = None;
     let mut wav = None;
+    let mut voice_model = None;
+    let mut dicts = Vec::new();
+    let mut say_text = None;
+    let mut style = None;
+    let mut out_path = None;
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--model" => model = args.next(),
             "--wav" => wav = args.next(),
+            "--voice" => voice_model = args.next(),
+            "--dict" => dicts.extend(args.next()),
+            "--say" => say_text = args.next(),
+            "--style" => style = args.next(),
+            "--out" => out_path = args.next(),
             _ => {}
         }
     }
+    if let Some(voice_model) = voice_model {
+        let [gold, silver] = dicts.as_slice() else {
+            eprintln!("usage: slp-speech --voice <onnx> --dict <us_gold> --dict <us_silver>");
+            std::process::exit(2);
+        };
+        return speak_main(&voice_model, gold, silver, say_text, style, out_path);
+    }
     let Some(model) = model else {
         eprintln!("usage: slp-speech --model <ggml file> [--wav <16 kHz mono wav>]");
+        eprintln!("       slp-speech --voice <onnx> --dict <us_gold> --dict <us_silver> [--say <text> --style <voice> --out <wav>]");
         std::process::exit(2);
     };
 
@@ -102,6 +134,104 @@ fn main() {
             Err(e) => say(&mut out, &error(&e)),
         }
     }
+}
+
+/// Read aloud: one text from `--say`, or requests over the pipe.
+fn speak_main(
+    model: &str,
+    gold: &str,
+    silver: &str,
+    say_text: Option<String>,
+    style: Option<String>,
+    out_path: Option<String>,
+) {
+    let started = Instant::now();
+    let mut kokoro = voice::Kokoro::load(Path::new(model), Path::new(gold), Path::new(silver))
+        .unwrap_or_else(|e| fail(&format!("could not load {model}: {e}")));
+
+    if let Some(text) = say_text {
+        let (Some(style), Some(out_path)) = (style, out_path) else {
+            fail("--say needs --style <voice file> and --out <wav>");
+        };
+        eprintln!("loaded in {} ms", started.elapsed().as_millis());
+        let at = Instant::now();
+        let samples = kokoro
+            .speak(&text, Path::new(&style), 1.0)
+            .unwrap_or_else(|e| fail(&e.to_string()));
+        let seconds = samples.len() as f32 / voice::SAMPLE_RATE as f32;
+        eprintln!("{} ms for {seconds:.1} s", at.elapsed().as_millis());
+        write_wav(&out_path, &samples).unwrap_or_else(|e| fail(&format!("{out_path}: {e}")));
+        return;
+    }
+
+    let stdin = io::stdin();
+    let mut input = stdin.lock();
+    let mut out = BufWriter::new(io::stdout().lock());
+    say(&mut out, "{\"ready\":true}");
+    let mut line = String::new();
+    loop {
+        line.clear();
+        match input.read_line(&mut line) {
+            Ok(0) | Err(_) => return, // the framework closed the pipe
+            Ok(_) => {}
+        }
+        if line.len() > MAX_TEXT {
+            say(&mut out, &error("the text is too long"));
+            continue;
+        }
+        let request: serde_json::Value = match serde_json::from_str(line.trim()) {
+            Ok(v) => v,
+            Err(e) => {
+                say(&mut out, &error(&format!("unreadable request: {e}")));
+                continue;
+            }
+        };
+        let text = request.get("text").and_then(|v| v.as_str()).unwrap_or("");
+        let Some(style) = request.get("style").and_then(|v| v.as_str()) else {
+            say(&mut out, &error("no voice was given"));
+            continue;
+        };
+        let speed = request.get("speed").and_then(|v| v.as_f64()).unwrap_or(1.0) as f32;
+        let at = Instant::now();
+        match kokoro.speak(text, Path::new(style), speed.clamp(0.5, 2.0)) {
+            Ok(samples) => {
+                say(
+                    &mut out,
+                    &format!("{{\"samples\":{},\"ms\":{}}}", samples.len(), at.elapsed().as_millis()),
+                );
+                let mut bytes = Vec::with_capacity(samples.len() * 4);
+                for s in &samples {
+                    bytes.extend_from_slice(&s.to_le_bytes());
+                }
+                let _ = out.write_all(&bytes);
+                let _ = out.flush();
+            }
+            Err(e) => say(&mut out, &error(&e.to_string())),
+        }
+    }
+}
+
+/// Write mono 24 kHz samples as a 16-bit WAV file.
+fn write_wav(path: &str, samples: &[f32]) -> io::Result<()> {
+    let rate = voice::SAMPLE_RATE;
+    let data_len = (samples.len() * 2) as u32;
+    let mut out = Vec::with_capacity(44 + data_len as usize);
+    out.extend_from_slice(b"RIFF");
+    out.extend_from_slice(&(36 + data_len).to_le_bytes());
+    out.extend_from_slice(b"WAVEfmt ");
+    out.extend_from_slice(&16u32.to_le_bytes());
+    out.extend_from_slice(&1u16.to_le_bytes());
+    out.extend_from_slice(&1u16.to_le_bytes());
+    out.extend_from_slice(&rate.to_le_bytes());
+    out.extend_from_slice(&(rate * 2).to_le_bytes());
+    out.extend_from_slice(&2u16.to_le_bytes());
+    out.extend_from_slice(&16u16.to_le_bytes());
+    out.extend_from_slice(b"data");
+    out.extend_from_slice(&data_len.to_le_bytes());
+    for s in samples {
+        out.extend_from_slice(&((s.clamp(-1.0, 1.0) * 32767.0) as i16).to_le_bytes());
+    }
+    std::fs::write(path, out)
 }
 
 /// What `samples` say.  No language is given: Whisper hears which one it is.
