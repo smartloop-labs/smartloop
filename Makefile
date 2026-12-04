@@ -235,6 +235,46 @@ define BUNDLE_SPEECH_MODEL
 endef
 
 
+# Bundle the read-aloud model (Kokoro) beside the Whisper one, under speech/,
+# where slp looks before it downloads.  It is four files: the network, two
+# pronunciation dictionaries and the default voice, named as in speech::MODELS
+# (each <name>|<url where it is published>|<sha256>).  Our bucket is tried
+# first, then the published copy.  A local build carries on without it.
+VOICE_MODEL_FILES := \
+	kokoro-q8f16.onnx|https://huggingface.co/onnx-community/Kokoro-82M-v1.0-ONNX/resolve/1939ad2a8e416c0acfeecc08a694d14ef25f2231/onnx/model_q8f16.onnx|04c658aec1b6008857c2ad10f8c589d4180d0ec427e7e6118ceb487e215c3cd0 \
+	kokoro-us_gold.json|https://raw.githubusercontent.com/hexgrad/misaki/fba1236595f2d2bf21d414ba6e57d25256afada3/misaki/data/us_gold.json|dc414872a49a28ae6c141463d502fd945f3b2fde040484fdc47d00cc4612686f \
+	kokoro-us_silver.json|https://raw.githubusercontent.com/hexgrad/misaki/fba1236595f2d2bf21d414ba6e57d25256afada3/misaki/data/us_silver.json|de8f67be911bb6c659187b4a65fd966b6a30e56350e0f790d763210b053ac475 \
+	kokoro-voices-af_heart.bin|https://huggingface.co/onnx-community/Kokoro-82M-v1.0-ONNX/resolve/1939ad2a8e416c0acfeecc08a694d14ef25f2231/voices/af_heart.bin|d583ccff3cdca2f7fae535cb998ac07e9fcb90f09737b9a41fa2734ec44a8f0b
+REQUIRE_VOICE_MODEL ?=
+define BUNDLE_VOICE_MODEL
+@mkdir -p $(SPEECH_CACHE_DIR) $(DIST_DIR)/speech
+@missing=0; for entry in $(foreach f,$(VOICE_MODEL_FILES),'$(f)'); do \
+		name=$${entry%%|*}; rest=$${entry#*|}; url=$${rest%%|*}; sum=$${rest#*|}; \
+		cached="$(SPEECH_CACHE_DIR)/$$name"; \
+		if [ ! -f "$$cached" ]; then \
+			for src in "$(SPEECH_MODEL_BASE_URL)/$$name" "$$url"; do \
+				echo "Downloading $$name from $$src"; \
+				if curl -fsSL --retry 5 --retry-all-errors --retry-delay 5 "$$src" -o "$$cached.part" \
+					&& [ "$$( (sha256sum "$$cached.part" 2>/dev/null || shasum -a 256 "$$cached.part") | awk '{print $$1}')" = "$$sum" ]; then \
+					mv "$$cached.part" "$$cached"; break; \
+				fi; \
+				rm -f "$$cached.part"; \
+			done; \
+		fi; \
+		if [ -f "$$cached" ]; then cp "$$cached" $(DIST_DIR)/speech/; else missing=1; fi; \
+	done; \
+	if [ $$missing = 0 ]; then \
+		echo "Bundled read-aloud model (Kokoro)"; \
+	else \
+		rm -f $(DIST_DIR)/speech/kokoro-*; \
+		if [ -n "$(REQUIRE_VOICE_MODEL)" ]; then \
+			echo "ERROR: could not bundle the read-aloud model and REQUIRE_VOICE_MODEL is set."; \
+			exit 1; \
+		fi; \
+		echo "WARNING: could not bundle the read-aloud model; the app will download it at first use."; \
+	fi
+endef
+
 help:
 	@echo "Available targets:"
 	@echo ""
@@ -249,7 +289,7 @@ help:
 	@echo "  run-debug-single - run-single with LOG_LEVEL=DEBUG"
 	@echo "  run-local       - Start the agent against the local API (http://localhost:8888)"
 	@echo "  test            - Check slp --help, then run the full test suite (cargo test)"
-	@echo "  build-speech    - Release build of slp-speech, the speech-to-text program slp starts"
+	@echo "  build-speech    - Release build of slp-speech, the speech program slp starts (Whisper + Kokoro)"
 	@echo "  fetch-speech    - Download slp-speech from release SPEECH_RELEASE on dl.smartloop.ai (default: install.sh's)"
 	@echo "  clean           - Remove cargo build output, dist/ and archives"
 	@echo ""
@@ -383,6 +423,7 @@ else
 endif
 	$(BUNDLE_EMBEDDINGS)
 	$(BUNDLE_SPEECH_MODEL)
+	$(BUNDLE_VOICE_MODEL)
 	@echo "Verifying binary..."
 	@$(DIST_BIN) --version || (echo "ERROR: slp binary verification failed" && exit 1)
 	@test -x $(DIST_DIR)/slp-speech$(EXE) || (echo "ERROR: slp-speech was not bundled" && exit 1)
