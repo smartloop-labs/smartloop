@@ -22,6 +22,7 @@ use std::sync::Arc;
 use serde_json::{json, Value};
 
 use crate::agents::connection_tools;
+use crate::agents::context_tools;
 use crate::agents::document_tools;
 use crate::agents::fetch_agent::FetchAgent;
 use crate::agents::image_tools;
@@ -144,10 +145,19 @@ pub fn guidance(ours: &[String]) -> Option<String> {
     if let Some(images) = image_tools::guidance(ours) {
         lines.push(images);
     }
+    // What the turn carries: attached images, trimmed history, the task.
+    if let Some(context) = context_tools::guidance(ours) {
+        lines.push(context);
+    }
     // Whatever else the framework runs is a connection's (see
     // `connection_tools`).
     let connections =
-        ours.iter().filter(|n| !is_builtin(n) && !document_tools::is_document_tool(n) && !image_tools::is_image_tool(n));
+        ours.iter().filter(|n| {
+        !is_builtin(n)
+            && !document_tools::is_document_tool(n)
+            && !image_tools::is_image_tool(n)
+            && !context_tools::is_context_tool(n)
+    });
     if let Some(connections) = connection_tools::guidance(connections.count()) {
         lines.push(connections);
     }
@@ -187,6 +197,7 @@ pub fn describe(name: &str, arguments: &str) -> String {
         },
         other if document_tools::is_document_tool(other) => document_tools::describe(other, arguments),
         image_tools::IMAGE_CREATE => image_tools::describe(arguments),
+        other if context_tools::is_context_tool(other) => context_tools::describe(other, arguments),
         other => format!("Calling {other}"),
     }
 }

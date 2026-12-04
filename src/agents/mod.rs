@@ -2,6 +2,7 @@
 
 pub mod agent;
 pub mod connection_tools;
+pub mod context_tools;
 pub mod dag_executor;
 pub mod document_tools;
 pub mod fetch_agent;

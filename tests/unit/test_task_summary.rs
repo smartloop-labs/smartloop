@@ -1,14 +1,14 @@
-//! Task summary: a client that ran a task over several turns sends the record
-//! it kept to `POST /v1/chat/summary`, and the answer model turns it into a
-//! few lines.  The record is capped before the model reads it, and an empty
-//! one never reaches the model.
+//! Task summary: a client running a task over several turns sends the record
+//! it keeps with each turn, and the model calls `summarize` with
+//! `{"source": "task"}` to have the answer model turn it into a few lines,
+//! which go to the client as a `chat.summary` event.  The record is capped
+//! before the model reads it.
 
-use std::sync::Arc;
-
-use smartloop::api::model::{TaskCheck, TaskCommand, TaskFile, TaskSummaryRequest};
-use smartloop::api::routers::chat_summary::{
-    summarize_task_with, task_record, MAX_COMMANDS, OUTPUT_MAX_CHARS, REPLY_MAX_CHARS,
+use smartloop::agents::context_tools::{
+    task_record, MAX_COMMANDS, OUTPUT_MAX_CHARS, REPLY_MAX_CHARS, SUMMARIZE,
 };
+use smartloop::api::model::{TaskCheck, TaskCommand, TaskFile, TaskSummaryRequest};
+use smartloop::api::routers::chat::{run_context_tool, ContextToolTurn};
 
 use crate::shared::api_chat::FakeChatService;
 
@@ -86,30 +86,52 @@ fn test_long_parts_are_capped() {
     assert!(!record.contains(&"r".repeat(REPLY_MAX_CHARS + 1)), "the reply is cut");
 }
 
-#[tokio::test]
-async fn test_the_model_summary_comes_back() {
-    let svc = Arc::new(FakeChatService::default());
+fn turn(task: Option<TaskSummaryRequest>, said: &str) -> ContextToolTurn {
+    ContextToolTurn {
+        images: Vec::new(),
+        user_message: "add a --verbose flag".to_string(),
+        history: None,
+        task,
+        said: said.to_string(),
+    }
+}
+
+#[test]
+fn test_the_model_summary_goes_to_the_client_and_the_model() {
+    let svc = FakeChatService::default();
     *svc.task_summary.lock() = Some("  Added a --verbose flag to src/main.rs; tests pass.\n".to_string());
-    let response = summarize_task_with(finished_task(), svc.clone()).await;
-    assert_eq!(response.summary.as_deref(), Some("Added a --verbose flag to src/main.rs; tests pass."));
+    let (result, summary) = run_context_tool(&svc, SUMMARIZE, r#"{"source": "task"}"#, turn(Some(finished_task()), ""));
+    assert_eq!(summary.as_deref(), Some("Added a --verbose flag to src/main.rs; tests pass."));
+    assert!(result.contains("Shown to the user") && result.contains("Don't repeat it"), "{result}");
     assert_eq!(svc.task_records.lock().as_slice(), [task_record(&finished_task())]);
 }
 
-#[tokio::test]
-async fn test_no_summary_is_null() {
-    let svc = Arc::new(FakeChatService::default());
-    let response = summarize_task_with(finished_task(), svc.clone()).await;
-    assert_eq!(response.summary, None);
-
-    *svc.task_summary.lock() = Some("   ".to_string());
-    assert_eq!(summarize_task_with(finished_task(), svc).await.summary, None, "a blank summary is no summary");
+#[test]
+fn test_the_reply_so_far_is_the_tasks_last() {
+    let svc = FakeChatService::default();
+    *svc.task_summary.lock() = Some("ok".to_string());
+    run_context_tool(&svc, SUMMARIZE, r#"{"source": "task"}"#, turn(Some(finished_task()), "Wrote src/cli.rs"));
+    let records = svc.task_records.lock();
+    assert!(records[0].contains("Last reply:\nWrote src/cli.rs"), "{}", records[0]);
 }
 
-#[tokio::test]
-async fn test_an_empty_task_never_reaches_the_model() {
-    let svc = Arc::new(FakeChatService::default());
-    *svc.task_summary.lock() = Some("unused".to_string());
-    let request = TaskSummaryRequest { request: "hi".to_string(), ..TaskSummaryRequest::default() };
-    assert_eq!(summarize_task_with(request, svc.clone()).await.summary, None);
+#[test]
+fn test_no_summary_goes_nowhere() {
+    let svc = FakeChatService::default();
+    let (result, summary) = run_context_tool(&svc, SUMMARIZE, r#"{"source": "task"}"#, turn(Some(finished_task()), ""));
+    assert_eq!(summary, None);
+    assert!(result.starts_with("No summary"), "{result}");
+
+    *svc.task_summary.lock() = Some("   ".to_string());
+    let (_, summary) = run_context_tool(&svc, SUMMARIZE, r#"{"source": "task"}"#, turn(Some(finished_task()), ""));
+    assert_eq!(summary, None, "a blank summary is no summary");
+}
+
+#[test]
+fn test_a_turn_without_a_task_says_so() {
+    let svc = FakeChatService::default();
+    let (result, summary) = run_context_tool(&svc, SUMMARIZE, r#"{"source": "task"}"#, turn(None, ""));
+    assert_eq!(summary, None);
+    assert!(result.contains("no task"), "{result}");
     assert!(svc.task_records.lock().is_empty());
 }

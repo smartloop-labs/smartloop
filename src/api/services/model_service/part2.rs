@@ -4298,6 +4298,43 @@ impl ModelService {
         Some(image_context_block(&perception, !IMAGE_CROSS_REF_RE.is_match(user_message)))
     }
 
+    /// The `image_read` tool's reading of `images`, asked `question`: the
+    /// vision model is loaded for it and freed after, and the reading kept
+    /// for the turn's later rounds.  `None` when no vision model can read
+    /// them or it fails.
+    pub fn read_image(&self, question: &str, images: &[(Vec<u8>, String)]) -> Option<String> {
+        if images.is_empty() {
+            return None;
+        }
+        let read = catch_unwind(AssertUnwindSafe(|| {
+            let _t = timing::phase("tool.image_read");
+            self.vision_perceive(question, images, VISION_PERCEPTION_MAX_TOKENS, None)
+        }));
+        self.unload_vision_model();
+        let reading = match read {
+            Ok(Ok(reading)) if !reading.trim().is_empty() => reading,
+            Ok(Ok(_)) => return None,
+            Ok(Err(e)) => {
+                tracing::warn!(target: LOG, "[image_read] failed: {e}");
+                return None;
+            }
+            Err(panic) => {
+                tracing::warn!(target: LOG, "[image_read] failed: {}", panic_message(&panic));
+                return None;
+            }
+        };
+        self.remember_image_perception(images, &reading);
+        Some(reading)
+    }
+
+    /// What was read from `images` earlier, if it is still kept.
+    pub fn cached_image_reading(&self, images: &[(Vec<u8>, String)]) -> Option<String> {
+        if images.is_empty() {
+            return None;
+        }
+        self.image_perceptions.lock().get(&Self::image_key(images)).cloned()
+    }
+
     /// A concrete description of `images` scoped to `user_message` — the
     /// orchestrator's image entry point.  Reuses `vision_answer`'s inference
     /// path (and its GPU-clip recovery) with a description-only prompt.

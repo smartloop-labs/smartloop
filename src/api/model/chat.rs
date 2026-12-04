@@ -128,6 +128,12 @@ pub struct ChatCompletionRequest {
     /// OpenAI `tool_choice`; only `"auto"` is honoured.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tool_choice: Option<serde_json::Value>,
+    /// The coding task this turn belongs to, as the client has recorded it
+    /// so far (`project_id` unused).  With it, a model that calls tools is
+    /// offered `summarize` over the task, and its summary comes back as a
+    /// `chat.summary` event: no request of its own once the task is over.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub task: Option<TaskSummaryRequest>,
 }
 
 impl Default for ChatCompletionRequest {
@@ -149,6 +155,7 @@ impl Default for ChatCompletionRequest {
             additional_message_params: None,
             tools: None,
             tool_choice: None,
+            task: None,
         }
     }
 }
@@ -622,10 +629,11 @@ pub struct FeedbackResponse {
     pub indexed: bool,
 }
 
-/// What a client saw a finished task do, for `POST /v1/chat/summary`.
+/// What a client saw its task do so far, sent as a chat request's `task`:
+/// what the `summarize` tool sums up (see `agents::context_tools`).
 #[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq, utoipa::ToSchema)]
 pub struct TaskSummaryRequest {
-    /// Project the task ran in; its models write the summary.
+    /// Project the task ran in; unused, as the chat request names it.
     #[serde(default)]
     pub project_id: Option<String>,
     /// What the user asked for.
@@ -673,12 +681,6 @@ pub struct TaskCommand {
 pub struct TaskCheck {
     pub command: String,
     pub passed: bool,
-}
-
-/// The summary of a finished task; `null` when none could be written.
-#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq, utoipa::ToSchema)]
-pub struct TaskSummaryResponse {
-    pub summary: Option<String>,
 }
 
 #[cfg(test)]
