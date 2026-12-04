@@ -22,6 +22,7 @@ mod test_capability_largest_first;
 mod test_capability_model_eviction;
 mod test_capability_model_reuses_resident;
 mod test_capability_skip_reason;
+mod test_chat_usage_frame;
 mod test_citation_step;
 mod test_citation_verification;
 mod test_condition_gate_first_step;
