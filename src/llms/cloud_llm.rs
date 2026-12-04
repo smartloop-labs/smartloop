@@ -113,6 +113,9 @@ pub fn describe_provider_failure(status: u16, body: &str, model: &str) -> String
     let message = serde_json::from_str::<Value>(body)
         .ok()
         .and_then(|v| v.pointer("/error/message").and_then(Value::as_str).map(str::to_string));
+    if model_inactive(status, body) {
+        return format!("{model} is unavailable right now. Try another model.");
+    }
     match status {
         // The key's spend limit: the allowance this session was given is used.
         402 => "You've used your cloud allowance for now.".to_string(),
@@ -123,6 +126,18 @@ pub fn describe_provider_failure(status: u16, body: &str, model: &str) -> String
         400 | 403 => message.unwrap_or_else(|| format!("{model} could not answer this request.")),
         _ => format!("{model} did not answer (HTTP {status})."),
     }
+}
+
+/// Whether the provider refused the model itself rather than the key:
+/// Respan answers `401` with code `activation_required` when the workspace
+/// the keys come from has no credits for the model.  A new key or a wait
+/// changes nothing, so it is neither retried nor replaced.
+fn model_inactive(status: u16, body: &str) -> bool {
+    status == 401
+        && serde_json::from_str::<Value>(body)
+            .ok()
+            .and_then(|v| v.pointer("/error/code").and_then(Value::as_str).map(|c| c == "activation_required"))
+            .unwrap_or(false)
 }
 
 /// The provider request for `model`: the server's fields for it, then the
@@ -368,6 +383,9 @@ impl CloudLLM {
             }
             let text = response.text().unwrap_or_default();
             tracing::warn!(target: LOG_TARGET, "[cloud] {} provider answered {status}: {text}", self.model_name);
+            if model_inactive(status, &text) {
+                return Err(describe_provider_failure(status, &text, &self.model_name));
+            }
             // A key minted seconds ago is refused until the provider has
             // caught up with it: wait that out with the same key, since a
             // replacement reserves another budget and is just as new.
