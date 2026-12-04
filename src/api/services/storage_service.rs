@@ -58,6 +58,9 @@ pub const LOG_TARGET: &str = "smartloop.api.services.storage_service";
 /// unregistered leftover under them is protected too.
 pub const BUNDLED_ORGS: &[&str] = &["smartloop-ai", "embeddings"];
 
+/// Where downloaded speech models sit under the models directory.
+const SPEECH_SUBDIR: &str = "speech";
+
 /// How a model's bytes are presented, keyed by the keep reason the scan
 /// already worked out.  `bundled` is its own group (`system`): infrastructure
 /// rather than a choice someone made.  Everything else that is held is the
@@ -1249,14 +1252,25 @@ fn models_category(workspace: &Workspace, model_service: Option<&dyn StorageMode
     let in_use = by_group.get("in_use").copied().unwrap_or(0);
     let system = by_group.get("system").copied().unwrap_or(0);
 
+    // The optional speech models someone downloaded (the default ships with
+    // the app, outside this tree).  Removed from the speech settings rather
+    // than by a clean, so they are their own figure.
+    let speech_dir = Path::new(&workspace.models_dir).join(SPEECH_SUBDIR);
+    let (speech, _) = walk_size(&speech_dir.to_string_lossy());
+
     report.insert("in_use".into(), Value::from(in_use));
     report.insert("system".into(), Value::from(system));
+    report.insert("speech".into(), Value::from(speech));
     // Inside the walked tree but holding no row of its own: the hidden
     // ``embeddings/.locks`` bookkeeping and loose files sitting directly under
     // an org directory, which is how the embedding GGUF actually lands.  Named
     // so the client can account for every byte it draws rather than reaching
     // the same figure by subtraction and calling the result "system".
-    let overhead = i128::from(bytes) - i128::from(in_use) - i128::from(system) - i128::from(reclaimable);
+    let overhead = i128::from(bytes)
+        - i128::from(in_use)
+        - i128::from(system)
+        - i128::from(reclaimable)
+        - i128::from(speech);
     report.insert("overhead".into(), Value::from(overhead.max(0) as u64));
     report
 }
