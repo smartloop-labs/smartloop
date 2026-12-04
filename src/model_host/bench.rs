@@ -64,8 +64,11 @@ pub fn time_one_stream(client: &dyn ModelClient, prompt: &str) -> anyhow::Result
     let mut first: Option<f64> = None;
     let mut chunks = 0usize;
     let mut chars = 0usize;
-    for text in client.stream(prompt, None, None, None, None)? {
-        let text = text?;
+    for chunk in client.stream(prompt, None, None, None, None)? {
+        let text = chunk?.text;
+        if text.is_empty() {
+            continue;
+        }
         if first.is_none() {
             first = Some(started.elapsed().as_secs_f64());
         }

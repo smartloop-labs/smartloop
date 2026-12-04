@@ -28,7 +28,7 @@ use smartloop::llms::base_llm::{
 use smartloop::llms::llama_cpp::{
     ChatCompletionOutput, ChatCompletionRequest, LlamaCpp, LlamaModel, LlamaState, LlamaToken,
 };
-use smartloop::model_host::client::{ModelClient, TextStream};
+use smartloop::model_host::client::{ModelClient, ChunkStream};
 use smartloop::model_host::remote_llm::RemoteLLM;
 
 // ------------------------------------------------------------------- fakes
@@ -189,9 +189,9 @@ impl ModelClient for RecordingClient {
         _capability: Option<&str>,
         _cancelled: Option<CancelEvent>,
         thinking: Option<bool>,
-    ) -> anyhow::Result<TextStream<'a>> {
+    ) -> anyhow::Result<ChunkStream<'a>> {
         self.streamed.lock().push(thinking);
-        Ok(Box::new(vec![Ok("a".to_string()), Ok("b".to_string())].into_iter()))
+        Ok(Box::new(vec![Ok(GenerationChunk::text("a")), Ok(GenerationChunk::text("b"))].into_iter()))
     }
 
     fn encode_texts(&self, _texts: &[String], _base_dir: Option<&str>) -> anyhow::Result<Option<Array2<f32>>> {

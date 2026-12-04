@@ -49,7 +49,7 @@ use crate::constants::{display_model_name, resolve_current_date, OPENING_TOKENS,
 use crate::db::embeddings;
 use crate::llms::base_llm::CancelEvent;
 use crate::llms::tool_calls::{call_lead, call_markers, call_start, parse_tool_calls, strip_tool_calls, with_tools_and_messages};
-use crate::model_host::client::{ModelClient, ModelHostError, TextStream};
+use crate::model_host::client::{ModelClient, ModelHostError, ChunkStream};
 use crate::tasks::IndexerTask;
 use crate::types::ANSWER_TIER;
 use crate::utils::timing;
@@ -579,7 +579,7 @@ impl ModelClient for UnavailableModelClient {
         _capability: Option<&str>,
         _cancelled: Option<CancelEvent>,
         _thinking: Option<bool>,
-    ) -> anyhow::Result<TextStream<'a>> {
+    ) -> anyhow::Result<ChunkStream<'a>> {
         self.err()
     }
     fn encode_texts(
@@ -2857,7 +2857,7 @@ impl Producer {
             Some(false),
         )?;
         for item in stream {
-            let text = item?;
+            let text = item?.text;
             if self.is_cancelled() {
                 break;
             }
@@ -3897,7 +3897,7 @@ fn stream_chunks_inner(
                             Ok(stream) => {
                                 for item in stream {
                                     let sent = match item {
-                                        Ok(text) => text_tx.send(Ok(text)),
+                                        Ok(chunk) => text_tx.send(Ok(chunk.text)),
                                         Err(e) => {
                                             let _ = text_tx.send(Err(e.to_string()));
                                             break;

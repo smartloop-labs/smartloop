@@ -27,7 +27,7 @@ use tonic::{Code, Status};
 
 use crate::api::services::model_service::ModelService;
 use crate::config::AppSettings;
-use crate::llms::base_llm::{BatchPrompt, CancelEvent, GenerationChunk};
+use crate::llms::base_llm::{BatchPrompt, CancelEvent, GenerationChunk, LlmUsage};
 use crate::model_host::pb;
 use crate::utils::timing;
 use crate::workspace::context::pinned_project_id;
@@ -100,9 +100,32 @@ impl ModelHostError {
     }
 }
 
-/// Streamed text as produced by [`ModelClient::stream`].  A failure part-way
-/// through surfaces as an `Err` item.
-pub type TextStream<'a> = Box<dyn Iterator<Item = anyhow::Result<String>> + 'a>;
+/// Streamed chunks as produced by [`ModelClient::stream`]: the model's text,
+/// the last with the call's usage.  A failure part-way through surfaces as an
+/// `Err` item.
+pub type ChunkStream<'a> = Box<dyn Iterator<Item = anyhow::Result<GenerationChunk>> + 'a>;
+
+/// A call's usage as it crosses the wire.
+pub(crate) fn usage_to_pb(usage: LlmUsage) -> pb::Usage {
+    pb::Usage {
+        model: usage.model,
+        prompt_tokens: usage.prompt_tokens,
+        completion_tokens: usage.completion_tokens,
+        cache_read_tokens: usage.cache_read_tokens,
+        cache_creation_tokens: usage.cache_creation_tokens,
+    }
+}
+
+/// A call's usage as it came over the wire.
+pub(crate) fn usage_from_pb(usage: pb::Usage) -> LlmUsage {
+    LlmUsage {
+        model: usage.model,
+        prompt_tokens: usage.prompt_tokens,
+        completion_tokens: usage.completion_tokens,
+        cache_read_tokens: usage.cache_read_tokens,
+        cache_creation_tokens: usage.cache_creation_tokens,
+    }
+}
 
 /// Send the timed request's id along, so the host's timing lines join it.
 fn tag_request<T>(request: &mut tonic::Request<T>, request_id: Option<String>) {
@@ -164,7 +187,7 @@ pub trait ModelClient: Send + Sync {
             .collect()
     }
 
-    /// Complete `prompt`, yielding text as it is produced.
+    /// Complete `prompt`, yielding text as it is produced, then its usage.
     ///
     /// `cancelled` is cooperative and observed between tokens — a native
     /// llama.cpp call cannot be interrupted mid-token, in-process or over the
@@ -176,7 +199,7 @@ pub trait ModelClient: Send + Sync {
         capability: Option<&str>,
         cancelled: Option<CancelEvent>,
         thinking: Option<bool>,
-    ) -> anyhow::Result<TextStream<'a>>;
+    ) -> anyhow::Result<ChunkStream<'a>>;
 
     // -- embedding ----------------------------------------------------------
 
@@ -544,9 +567,6 @@ impl ModelClient for InProcessModelClient {
         texts
     }
 
-    /// `GenerationChunk` in, plain text out — the wire carries text, so the
-    /// in-process path yields the same thing rather than making every caller
-    /// handle two shapes.
     fn stream<'a>(
         &'a self,
         prompt: &str,
@@ -554,13 +574,13 @@ impl ModelClient for InProcessModelClient {
         capability: Option<&str>,
         cancelled: Option<CancelEvent>,
         thinking: Option<bool>,
-    ) -> anyhow::Result<TextStream<'a>> {
+    ) -> anyhow::Result<ChunkStream<'a>> {
         let mut t = timing::llm_call("stream", capability, model_name, prompt.len());
         let chunks = self
             .service
             .stream_completion(prompt, model_name, cancelled, capability, thinking)?;
         t.note_served_by();
-        Ok(timing::timed_stream(Box::new(chunks.map(|chunk| chunk.map(|c| c.text))), t))
+        Ok(timing::timed_stream(chunks, t))
     }
 
     /// `encode_local`, not `encode_texts`: this process owns the embedder, and
@@ -962,7 +982,7 @@ fn open_unix_channel(path: &str) -> Result<tonic::transport::Channel, ModelHostE
 /// the iterator part-way aborts the RPC, which cancels it server-side.
 struct RemoteTextStream<'a> {
     client: &'a RemoteModelClient,
-    receiver: tokio::sync::mpsc::Receiver<Result<String, Status>>,
+    receiver: tokio::sync::mpsc::Receiver<Result<GenerationChunk, Status>>,
     task: tokio::task::JoinHandle<()>,
     cancelled: Option<CancelEvent>,
     done: bool,
@@ -977,7 +997,7 @@ impl RemoteTextStream<'_> {
 }
 
 impl Iterator for RemoteTextStream<'_> {
-    type Item = anyhow::Result<String>;
+    type Item = anyhow::Result<GenerationChunk>;
 
     fn next(&mut self) -> Option<Self::Item> {
         if self.done {
@@ -988,7 +1008,7 @@ impl Iterator for RemoteTextStream<'_> {
                 self.finish();
                 None
             }
-            Some(Ok(text)) => {
+            Some(Ok(chunk)) => {
                 if self.cancelled.as_ref().is_some_and(|event| event.load(Ordering::SeqCst)) {
                     // Advisory, exactly like the old cancel frame: the host
                     // stops between tokens, and the channel stays usable for
@@ -996,7 +1016,7 @@ impl Iterator for RemoteTextStream<'_> {
                     self.finish();
                     return None;
                 }
-                Some(Ok(text))
+                Some(Ok(chunk))
             }
             Some(Err(status)) => {
                 self.finish();
@@ -1099,7 +1119,7 @@ impl ModelClient for RemoteModelClient {
         capability: Option<&str>,
         cancelled: Option<CancelEvent>,
         thinking: Option<bool>,
-    ) -> anyhow::Result<TextStream<'a>> {
+    ) -> anyhow::Result<ChunkStream<'a>> {
         let t = timing::llm_call("stream", capability, model_name, prompt.len());
         let request = pb::StreamRequest {
             prompt: prompt.to_string(),
@@ -1110,7 +1130,7 @@ impl ModelClient for RemoteModelClient {
             local_only: crate::llms::cloud_llm::local_only(),
         };
         let mut stub = self.connect()?;
-        let (sender, receiver) = tokio::sync::mpsc::channel::<Result<String, Status>>(16);
+        let (sender, receiver) = tokio::sync::mpsc::channel::<Result<GenerationChunk, Status>>(16);
         let mut request = tonic::Request::new(request);
         tag_request(&mut request, timing::current_id());
         // No deadline: a long answer is not a hung host.
@@ -1124,7 +1144,8 @@ impl ModelClient for RemoteModelClient {
                     loop {
                         match chunks.message().await {
                             Ok(Some(chunk)) => {
-                                if sender.send(Ok(chunk.text)).await.is_err() {
+                                let chunk = GenerationChunk { text: chunk.text, usage: chunk.usage.map(usage_from_pb) };
+                                if sender.send(Ok(chunk)).await.is_err() {
                                     break;
                                 }
                             }

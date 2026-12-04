@@ -22,7 +22,7 @@ use std::sync::atomic::Ordering;
 use parking_lot::Mutex;
 
 use crate::llms::base_llm::{
-    BaseLLM, BatchPrompt, CallOptions, CancelEvent, ChatMessage, GenerationChunk, GenerationStream, clean_reply,
+    BaseLLM, BatchPrompt, CallOptions, CancelEvent, ChatMessage, GenerationStream, clean_reply,
 };
 use crate::model_host::client::ModelClient;
 
@@ -173,12 +173,12 @@ impl BaseLLM for RemoteLLM {
                 return None;
             }
             match texts.next() {
-                Some(Ok(text)) => {
+                Some(Ok(chunk)) => {
                     if cancelled.as_ref().is_some_and(|event| event.load(Ordering::SeqCst)) {
                         done = true;
                         return None;
                     }
-                    Some(GenerationChunk::text(text))
+                    Some(chunk)
                 }
                 Some(Err(exc)) => {
                     tracing::error!(target: LOG_TARGET, "Remote LLM stream failed: {exc}");

@@ -19,10 +19,10 @@ use parking_lot::{Mutex, RwLock};
 
 use smartloop::agents::orchestration::model_router::{ModelRouter, ModelRouterOptions, ProgressCallback};
 use smartloop::api::services::model_service::{ModelService, ModelServiceHooks};
-use smartloop::llms::base_llm::{BaseLLM, CallOptions, CancelEvent, ChatMessage};
+use smartloop::llms::base_llm::{BaseLLM, CallOptions, CancelEvent, ChatMessage, GenerationChunk, LlmUsage};
 use smartloop::model::model_manager::Model;
 use smartloop::model_host::client::{
-    InProcessModelClient, LocalModelService, ModelClient, RemoteModelClient, TextStream,
+    InProcessModelClient, LocalModelService, ModelClient, RemoteModelClient, ChunkStream,
 };
 use smartloop::model_host::remote_llm::{DEFAULT_MAX_CONTEXT_TOKENS, RemoteLLM};
 use smartloop::types::ModelCapability;
@@ -106,14 +106,18 @@ impl ModelClient for FakeClient {
         capability: Option<&str>,
         cancelled: Option<CancelEvent>,
         _thinking: Option<bool>,
-    ) -> anyhow::Result<TextStream<'a>> {
+    ) -> anyhow::Result<ChunkStream<'a>> {
         self.record("stream", prompt, capability);
         let mut chunks = self.chunks.clone().into_iter();
+        let mut usage = Some(streamed_usage());
         Ok(Box::new(std::iter::from_fn(move || {
             if cancelled.as_ref().is_some_and(|c| c.load(Ordering::SeqCst)) {
                 return None;
             }
-            chunks.next().map(Ok)
+            match chunks.next() {
+                Some(text) => Some(Ok(GenerationChunk::text(text))),
+                None => usage.take().map(|usage| Ok(GenerationChunk { text: String::new(), usage: Some(usage) })),
+            }
         })))
     }
 
@@ -270,6 +274,18 @@ fn test_streaming_yields_generation_chunks() {
     let handle = llm(&client);
     let chunks: Vec<String> = handle.stream("go", CallOptions::default()).map(|c| c.text).collect();
     assert_eq!(chunks.concat(), "thinking done");
+}
+
+/// The usage the fake host reports at the end of every stream.
+fn streamed_usage() -> LlmUsage {
+    LlmUsage { model: "hosted".into(), prompt_tokens: 7, completion_tokens: 3, ..Default::default() }
+}
+
+#[test]
+fn test_streaming_passes_the_hosts_usage_on() {
+    let client = client();
+    let chunks: Vec<GenerationChunk> = llm(&client).stream("go", CallOptions::default()).collect();
+    assert_eq!(chunks.last().unwrap().usage, Some(streamed_usage()));
 }
 
 #[test]
