@@ -7,23 +7,31 @@
 //! reads back what was said.  It is let go of after a few idle minutes, and
 //! exits by itself when the framework does (its input closes).
 //!
-//! The model is one file, fetched like the embedding model: a copy shipped
-//! beside the executable is used as is, else it is downloaded once from our
-//! bucket into `<slp home>/models/speech/`.
+//! The model is one of [`MODELS`], a ggml file each.  The default ships
+//! beside the executable; the others are downloaded on request into the
+//! workspace's `models/speech/`, beside the embedding model, by the shared
+//! model downloader, from our
+//! bucket or else Hugging Face, and kept only if their SHA-256 matches.
 
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use indexmap::IndexMap;
 use once_cell::sync::Lazy;
 use parking_lot::Mutex;
 use serde_json::Value;
+use sha2::{Digest, Sha256};
 
-use crate::auth::credential_store::slp_home;
 use crate::config::AppSettings;
-use crate::db::llama_embeddings::cdn_gguf_path;
+use crate::model::downloader::artifact_downloader::{SLPArtifactDownloader, discard_partial_file};
+use crate::model::downloader::cancellation::{self, CancelToken};
+use crate::model::downloader::inflight;
+use crate::model::downloader::slp_downloader::DownloadProgress;
+use crate::utils::logging_setup::get_logger;
+use crate::workspace::workspace::Workspace;
 
 const LOG_TARGET: &str = "smartloop.speech";
 
@@ -33,7 +41,7 @@ pub const SAMPLE_RATE: u32 = 16_000;
 /// Where a packaged build keeps the model, beside the executable.
 pub const BUNDLE_SUBDIR: &str = "speech";
 
-/// Where a downloaded model is kept, under the framework's home.
+/// Where a downloaded model is kept, under the workspace directory.
 pub const CACHE_SUBDIR: &str = "models/speech";
 
 /// How long the program is kept after it was last used.
@@ -53,6 +61,12 @@ pub enum SpeechError {
     BadAudio(String),
     /// The program failed.
     Failed(String),
+    /// No model goes by this id.
+    UnknownModel(String),
+    /// The model can't be changed right now; says why.
+    Conflict(String),
+    /// A download was stopped by its caller.
+    Cancelled,
 }
 
 impl std::fmt::Display for SpeechError {
@@ -67,11 +81,67 @@ impl std::fmt::Display for SpeechError {
             }
             SpeechError::BadAudio(why) => write!(f, "{why}"),
             SpeechError::Failed(why) => write!(f, "Speech could not be transcribed: {why}"),
+            SpeechError::UnknownModel(id) => write!(f, "There is no speech model called {id}."),
+            SpeechError::Conflict(why) => write!(f, "{why}"),
+            SpeechError::Cancelled => write!(f, "The download was cancelled."),
         }
     }
 }
 
 impl std::error::Error for SpeechError {}
+
+/// Hugging Face's copies of whisper.cpp's models, tried after our bucket.
+pub const HF_BASE_URL: &str = "https://huggingface.co/ggerganov/whisper.cpp/resolve/main";
+
+/// A Whisper model that can be chosen.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SpeechModel {
+    pub id: &'static str,
+    pub label: &'static str,
+    pub file: &'static str,
+    pub bytes: u64,
+    pub sha256: &'static str,
+}
+
+/// The models on offer, smallest first.  The first is the default and the
+/// one packaged builds ship with.
+pub const MODELS: &[SpeechModel] = &[
+    SpeechModel {
+        id: "base",
+        label: "Base",
+        file: "ggml-base-q5_1.bin",
+        bytes: 59_707_625,
+        sha256: "422f1ae452ade6f30a004d7e5c6a43195e4433bc370bf23fac9cc591f01a8898",
+    },
+    SpeechModel {
+        id: "small",
+        label: "Small",
+        file: "ggml-small-q5_1.bin",
+        bytes: 190_085_487,
+        sha256: "ae85e4a935d7a567bd102fe55afc16bb595bdb618e11b2fc7591bc08120411bb",
+    },
+    SpeechModel {
+        id: "large-v3-turbo",
+        label: "Large v3 Turbo",
+        file: "ggml-large-v3-turbo-q5_0.bin",
+        bytes: 574_041_195,
+        sha256: "394221709cd5ad1f40c46e6031ca61bce88931e6e088c188294c6d5a55ffa7e2",
+    },
+];
+
+pub const DEFAULT_MODEL: &str = "base";
+
+/// The model for `id`; none or blank is the default.
+pub fn find_model(id: Option<&str>) -> Result<&'static SpeechModel, SpeechError> {
+    let id = id
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(DEFAULT_MODEL);
+    MODELS
+        .iter()
+        .find(|m| m.id == id)
+        .ok_or_else(|| SpeechError::UnknownModel(id.to_string()))
+}
 
 /// Something that turns samples into text (test seam for the program).
 pub type Transcriber = Arc<dyn Fn(&[f32]) -> Result<String, SpeechError> + Send + Sync>;
@@ -85,6 +155,8 @@ pub fn set_transcriber(transcriber: Option<Transcriber>) {
 
 /// The running program and the two ends of its pipe.
 struct Engine {
+    /// The model file it loaded.
+    model: PathBuf,
     child: Child,
     input: ChildStdin,
     output: BufReader<ChildStdout>,
@@ -119,39 +191,229 @@ pub fn program_path() -> Option<PathBuf> {
     path.is_file().then_some(path)
 }
 
-/// The model if it is already on this machine: `SLP_SPEECH_MODEL`, a copy
-/// shipped beside the executable, or one downloaded before.
-pub fn local_model_path(settings: &AppSettings) -> Option<PathBuf> {
-    if let Ok(path) = std::env::var("SLP_SPEECH_MODEL") {
-        if !path.is_empty() {
-            let path = PathBuf::from(path);
-            return path.is_file().then_some(path);
+/// A copy shipped beside the executable.
+fn bundled_path(model: &SpeechModel) -> Option<PathBuf> {
+    let exe = std::env::current_exe().ok()?;
+    let path = exe.parent()?.join(BUNDLE_SUBDIR).join(model.file);
+    path.is_file().then_some(path)
+}
+
+/// Where a download of `model` is kept; `None` before there is a workspace.
+pub fn cached_path(model: &SpeechModel) -> Option<PathBuf> {
+    let (_, workspace_dir) = Workspace::stored_location()?;
+    Some(Path::new(&workspace_dir).join(CACHE_SUBDIR).join(model.file))
+}
+
+/// The model if it is already on this machine: `SLP_SPEECH_MODEL` (in place
+/// of the default), a copy shipped beside the executable, or a whole download.
+pub fn local_model_path(model: &SpeechModel) -> Option<PathBuf> {
+    if model.id == DEFAULT_MODEL {
+        if let Ok(path) = std::env::var("SLP_SPEECH_MODEL") {
+            if !path.is_empty() {
+                let path = PathBuf::from(path);
+                return path.is_file().then_some(path);
+            }
         }
     }
-    let file = &settings.speech_model_file;
-    let bundled = std::env::current_exe()
-        .ok()
-        .and_then(|exe| Some(exe.parent()?.join(BUNDLE_SUBDIR).join(file)));
-    if let Some(path) = bundled.filter(|p| p.is_file()) {
+    if let Some(path) = bundled_path(model) {
         return Some(path);
     }
-    let cached = slp_home().join(CACHE_SUBDIR).join(file);
-    cached.is_file().then_some(cached)
+    cached_path(model).filter(|cached| {
+        std::fs::metadata(cached).is_ok_and(|m| m.is_file() && m.len() == model.bytes)
+    })
 }
 
 /// The model, downloaded first if it isn't here yet.  Blocking.
-fn model_path(settings: &AppSettings) -> Result<PathBuf, SpeechError> {
-    if let Some(path) = local_model_path(settings) {
+fn model_path(model: &'static SpeechModel) -> Result<PathBuf, SpeechError> {
+    if let Some(path) = local_model_path(model) {
         return Ok(path);
     }
-    let cache = slp_home().join(CACHE_SUBDIR);
-    cdn_gguf_path(
-        Some(&cache.to_string_lossy()),
-        &settings.speech_model_base_url,
-        &settings.speech_model_file,
-    )
-    .map(PathBuf::from)
-    .ok_or(SpeechError::NoModel)
+    download_model(model, &AppSettings::new().speech_model_base_url, |_, _| {})
+}
+
+/// The key a speech model's download goes by in the shared cancel registry.
+fn download_key(id: &str) -> String {
+    format!("speech:{id}")
+}
+
+pub fn is_downloading(id: &str) -> bool {
+    cancellation::find(&download_key(id)).is_some()
+}
+
+/// Ask a download under way to stop; whether there was one.
+pub fn cancel_download(id: &str) -> bool {
+    cancellation::request_cancel(&download_key(id)).is_some()
+}
+
+/// Releases a download's place in the cancel registry, however it ends.
+struct Registration {
+    key: String,
+    token: CancelToken,
+}
+
+impl Drop for Registration {
+    fn drop(&mut self) {
+        cancellation::end(&self.key, &self.token);
+    }
+}
+
+/// Fetch `model` into the cache from `base_url`, else Hugging Face, keeping
+/// it only if its SHA-256 matches.  `on_progress` is handed bytes so far and
+/// the total.  Blocking.
+pub fn download_model(
+    model: &'static SpeechModel,
+    base_url: &str,
+    on_progress: impl Fn(u64, u64) + Send + Sync + 'static,
+) -> Result<PathBuf, SpeechError> {
+    let mut sources: Vec<String> = Vec::new();
+    for base in [base_url, HF_BASE_URL] {
+        let url = format!("{}/{}", base.trim_end_matches('/'), model.file);
+        if !base.is_empty() && !sources.contains(&url) {
+            sources.push(url);
+        }
+    }
+    download_from(model, &sources, on_progress)
+}
+
+/// [`download_model`] from these URLs, tried in turn.  Blocking.
+pub fn download_from(
+    model: &'static SpeechModel,
+    sources: &[String],
+    on_progress: impl Fn(u64, u64) + Send + Sync + 'static,
+) -> Result<PathBuf, SpeechError> {
+    if let Some(path) = local_model_path(model) {
+        return Ok(path);
+    }
+    let key = download_key(model.id);
+    let token = cancellation::begin(&key).map_err(|_| {
+        SpeechError::Conflict(format!("{} is already downloading.", model.label))
+    })?;
+    let _registration = Registration {
+        key,
+        token: token.clone(),
+    };
+    let target = cached_path(model).ok_or_else(|| {
+        SpeechError::Conflict("Speech models can be downloaded once the workspace is set up.".into())
+    })?;
+    let dir = target.parent().expect("cache path has a parent").to_path_buf();
+    std::fs::create_dir_all(&dir).map_err(|e| SpeechError::Failed(e.to_string()))?;
+    let _mark = inflight::downloading(&dir);
+
+    let downloader = SLPArtifactDownloader::system(
+        dir.clone(),
+        Arc::new(get_logger(LOG_TARGET)),
+        Some(token.clone()),
+    );
+    let progress = Arc::new(move |p: DownloadProgress| on_progress(p.downloaded, p.total));
+
+    for url in sources {
+        let artifacts = IndexMap::from([(model.file.to_string(), url.clone())]);
+        let outcome = downloader.download_artifacts(
+            &artifacts,
+            &dir,
+            Some(progress.clone()),
+            "[speech]",
+            &dir,
+            model.label,
+        );
+        match outcome {
+            Ok(_) => match sha256_of(&target) {
+                Ok(sum) if sum == model.sha256 => {
+                    tracing::info!(target: LOG_TARGET, "[speech] downloaded {} from {url}", model.file);
+                    return Ok(target);
+                }
+                Ok(_) => {
+                    tracing::warn!(target: LOG_TARGET, "[speech] {} from {url} does not match its checksum", model.file);
+                    let _ = std::fs::remove_file(&target);
+                }
+                Err(e) => tracing::warn!(target: LOG_TARGET, "[speech] could not read {}: {e}", model.file),
+            },
+            Err(e) if e.is_cancelled() && token.interrupted() => {
+                // Shutting down: the bytes stay for the next try to resume.
+                return Err(SpeechError::Failed(
+                    "the download was interrupted because the server is shutting down".into(),
+                ));
+            }
+            // A cancel can land after the last byte, with the file already
+            // in place; nothing is kept either way.
+            Err(e) if e.is_cancelled() => {
+                let _ = discard_partial_file(&dir, model.file);
+                let _ = std::fs::remove_file(&target);
+                return Err(SpeechError::Cancelled);
+            }
+            // Not every source has every model (our bucket only has the
+            // default), so a miss here is the next source's turn.
+            Err(e) => {
+                tracing::warn!(target: LOG_TARGET, "[speech] could not download {} from {url}: {e}", model.file);
+            }
+        }
+    }
+    Err(SpeechError::NoModel)
+}
+
+/// The hex SHA-256 of the file at `path`.
+fn sha256_of(path: &Path) -> std::io::Result<String> {
+    let mut file = std::fs::File::open(path)?;
+    let mut hasher = Sha256::new();
+    let mut buf = vec![0u8; 1 << 20];
+    loop {
+        let n = file.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    Ok(hex::encode(hasher.finalize()))
+}
+
+/// Remove a downloaded model.  The one shipped with the app stays.
+pub fn delete_model(id: &str) -> Result<(), SpeechError> {
+    let model = find_model(Some(id))?;
+    if is_downloading(model.id) {
+        return Err(SpeechError::Conflict(format!(
+            "{} is still downloading.",
+            model.label
+        )));
+    }
+    let Some(cached) = cached_path(model).filter(|c| c.is_file()) else {
+        if bundled_path(model).is_some() {
+            return Err(SpeechError::Conflict(format!(
+                "{} comes with the app and can't be removed.",
+                model.label
+            )));
+        }
+        return Ok(());
+    };
+    {
+        let mut engine = ENGINE.lock();
+        if engine.as_ref().is_some_and(|e| e.model == cached) {
+            *engine = None;
+        }
+    }
+    std::fs::remove_file(&cached).map_err(|e| SpeechError::Failed(e.to_string()))
+}
+
+/// A model on offer and where it stands on this machine.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ModelInfo {
+    pub model: &'static SpeechModel,
+    /// On disk, ready to load.
+    pub downloaded: bool,
+    /// Shipped with the app (can't be removed).
+    pub bundled: bool,
+    pub downloading: bool,
+}
+
+pub fn models() -> Vec<ModelInfo> {
+    MODELS
+        .iter()
+        .map(|model| ModelInfo {
+            model,
+            downloaded: local_model_path(model).is_some(),
+            bundled: bundled_path(model).is_some(),
+            downloading: is_downloading(model.id),
+        })
+        .collect()
 }
 
 /// Whether speech can be transcribed here, and whether the model is on disk.
@@ -163,17 +425,19 @@ pub struct Status {
     pub model_ready: bool,
 }
 
-pub fn status() -> Status {
+/// For the model `id` (the default when `None`).
+pub fn status(id: Option<&str>) -> Result<Status, SpeechError> {
+    let model = find_model(id)?;
     if TRANSCRIBER.lock().is_some() {
-        return Status {
+        return Ok(Status {
             available: true,
             model_ready: true,
-        };
+        });
     }
-    Status {
+    Ok(Status {
         available: program_path().is_some(),
-        model_ready: local_model_path(&AppSettings::new()).is_some(),
-    }
+        model_ready: local_model_path(model).is_some(),
+    })
 }
 
 fn start(program: &Path, model: &Path) -> Result<Engine, SpeechError> {
@@ -201,6 +465,7 @@ fn start(program: &Path, model: &Path) -> Result<Engine, SpeechError> {
         .take()
         .ok_or_else(|| SpeechError::Failed("no pipe from slp-speech".into()))?;
     let mut engine = Engine {
+        model: model.to_path_buf(),
         child,
         input,
         output: BufReader::new(output),
@@ -287,12 +552,20 @@ fn reap_when_idle() {
     });
 }
 
-/// With the engine running (model fetched and loaded first if need be).
-fn with_engine<T>(f: impl Fn(&mut Engine) -> Result<T, SpeechError>) -> Result<T, SpeechError> {
+/// With the engine running `id` (fetched and loaded first if need be).
+fn with_engine<T>(
+    id: Option<&str>,
+    f: impl Fn(&mut Engine) -> Result<T, SpeechError>,
+) -> Result<T, SpeechError> {
+    let model = find_model(id)?;
     let program = program_path().ok_or(SpeechError::NotInstalled)?;
-    let model = model_path(&AppSettings::new())?;
+    let model = model_path(model)?;
     reap_when_idle();
     let mut slot = ENGINE.lock();
+    // Another model was asked for: let go of the one loaded.
+    if slot.as_ref().is_some_and(|e| e.model != model) {
+        *slot = None;
+    }
     // A program that died since it was last used is started again, once.
     for attempt in 0..2 {
         if slot.is_none() {
@@ -315,18 +588,20 @@ fn with_engine<T>(f: impl Fn(&mut Engine) -> Result<T, SpeechError>) -> Result<T
 
 /// Fetch the model if it isn't here and load it, ahead of the first words.
 /// Blocking.
-pub fn prepare() -> Result<(), SpeechError> {
+pub fn prepare(id: Option<&str>) -> Result<(), SpeechError> {
+    find_model(id)?;
     if TRANSCRIBER.lock().is_some() {
         return Ok(());
     }
-    with_engine(|engine| {
+    with_engine(id, |engine| {
         engine.used = Instant::now();
         Ok(())
     })
 }
 
 /// What `samples` (mono, [`SAMPLE_RATE`]) say.  Blocking.
-pub fn transcribe(samples: &[f32]) -> Result<String, SpeechError> {
+pub fn transcribe(samples: &[f32], id: Option<&str>) -> Result<String, SpeechError> {
+    find_model(id)?;
     if samples.len() > SAMPLE_RATE as usize * MAX_SECONDS {
         return Err(SpeechError::BadAudio(format!(
             "The recording is longer than {MAX_SECONDS} seconds."
@@ -339,7 +614,7 @@ pub fn transcribe(samples: &[f32]) -> Result<String, SpeechError> {
     if let Some(transcriber) = stand_in {
         return transcriber(samples);
     }
-    with_engine(|engine| ask(engine, samples))
+    with_engine(id, |engine| ask(engine, samples))
 }
 
 /// The samples of a WAV file, as Whisper takes them: mono at [`SAMPLE_RATE`].
@@ -533,18 +808,42 @@ mod tests {
     fn the_program_says_what_a_recording_says_and_comes_back_after_dying() {
         let wav = std::fs::read(std::env::var("SLP_SPEECH_WAV").unwrap()).unwrap();
         let samples = decode_wav(&wav).unwrap();
-        prepare().unwrap();
-        let first = transcribe(&samples).unwrap();
+        prepare(None).unwrap();
+        let first = transcribe(&samples, None).unwrap();
         assert!(!first.is_empty());
         // Killed behind our back, it is started again for the next sentence.
         ENGINE.lock().as_mut().unwrap().child.kill().unwrap();
-        assert_eq!(transcribe(&samples).unwrap(), first);
+        assert_eq!(transcribe(&samples, None).unwrap(), first);
         println!("{first}");
     }
 
     #[test]
     fn a_recording_too_long_is_refused_before_anything_runs() {
         let long = vec![0.0f32; SAMPLE_RATE as usize * MAX_SECONDS + 1];
-        assert!(matches!(transcribe(&long), Err(SpeechError::BadAudio(_))));
+        assert!(matches!(
+            transcribe(&long, None),
+            Err(SpeechError::BadAudio(_))
+        ));
+    }
+
+    #[test]
+    fn a_model_is_found_by_id_and_none_means_the_default() {
+        assert_eq!(find_model(None).unwrap().id, DEFAULT_MODEL);
+        assert_eq!(find_model(Some(" ")).unwrap().id, DEFAULT_MODEL);
+        assert_eq!(
+            find_model(Some("small")).unwrap().file,
+            "ggml-small-q5_1.bin"
+        );
+        assert_eq!(
+            find_model(Some("huge")),
+            Err(SpeechError::UnknownModel("huge".into()))
+        );
+    }
+
+    #[test]
+    fn every_model_is_bigger_than_the_one_before() {
+        assert_eq!(MODELS[0].id, DEFAULT_MODEL);
+        assert!(MODELS.windows(2).all(|w| w[0].bytes < w[1].bytes));
+        assert!(MODELS.iter().all(|m| m.sha256.len() == 64));
     }
 }

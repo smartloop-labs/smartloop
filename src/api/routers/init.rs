@@ -412,7 +412,7 @@ pub fn cancelled_event(model_name: &str) -> String {
 }
 
 /// A `text/event-stream` response with the headers both routes send.
-fn sse_response<S>(stream: S) -> Response
+pub fn sse_response<S>(stream: S) -> Response
 where
     S: Stream<Item = String> + Send + 'static,
 {

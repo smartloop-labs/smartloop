@@ -9,16 +9,27 @@
 //! model is on disk yet, and `POST /v1/audio/prepare` fetches and loads the
 //! model ahead of the first words, so a client can say it is doing so rather
 //! than seem to hang on the first sentence.
+//!
+//! Each takes the Whisper model to use (`model`, the default when left out).
+//! `/v1/audio/models` lists the ones on offer; a larger one is downloaded
+//! with progress, cancelled, or removed again there.
+
+use std::time::{Duration, Instant};
 
 use axum::extract::multipart::MultipartRejection;
-use axum::extract::{DefaultBodyLimit, Multipart};
-use axum::routing::{get, post};
+use axum::extract::{DefaultBodyLimit, Multipart, Path, Query};
+use axum::response::Response;
+use axum::routing::{delete, get, post};
 use axum::{Json, Router};
 use serde::{Deserialize, Serialize};
+use parking_lot::Mutex;
+use serde_json::json;
 
-use crate::speech::{self, SpeechError};
+use crate::config::AppSettings;
+use crate::speech::{self, ModelInfo, SpeechError};
 
 use super::_errors::{HTTPException, read_form, run_blocking};
+use super::init::{sse_event, sse_response};
 
 /// Logger name used by this router.
 pub const LOGGER: &str = "smartloop.api.routers.audio";
@@ -41,18 +52,65 @@ pub struct AudioStatusResponse {
     pub model_ready: bool,
 }
 
+/// The Whisper model a request is for.
+#[derive(Debug, Clone, Deserialize, Default, utoipa::IntoParams)]
+#[into_params(parameter_in = Query)]
+pub struct ModelQuery {
+    /// A model id from `GET /v1/audio/models`; the default when left out.
+    pub model: Option<String>,
+}
+
+/// A speech model on offer and where it stands on this machine.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, utoipa::ToSchema)]
+pub struct SpeechModelResponse {
+    pub id: String,
+    pub label: String,
+    /// Download size.
+    pub bytes: u64,
+    /// On disk, ready to use.
+    pub downloaded: bool,
+    /// Shipped with the app; can't be removed.
+    pub bundled: bool,
+    pub downloading: bool,
+    /// Used when no model is named.
+    pub default: bool,
+}
+
+impl From<ModelInfo> for SpeechModelResponse {
+    fn from(info: ModelInfo) -> Self {
+        SpeechModelResponse {
+            id: info.model.id.to_string(),
+            label: info.model.label.to_string(),
+            bytes: info.model.bytes,
+            downloaded: info.downloaded,
+            bundled: info.bundled,
+            downloading: info.downloading,
+            default: info.model.id == speech::DEFAULT_MODEL,
+        }
+    }
+}
+
 /// Routes under `/v1/audio` (tag `audio`).
 pub fn router() -> Router {
     Router::new()
         .route("/v1/audio/transcriptions", post(create_transcription))
         .route("/v1/audio/status", get(get_audio_status))
         .route("/v1/audio/prepare", post(prepare_audio))
+        .route("/v1/audio/models", get(list_speech_models))
+        .route("/v1/audio/models/{id}", delete(delete_speech_model))
+        .route(
+            "/v1/audio/models/{id}/download",
+            post(download_speech_model).delete(cancel_speech_model_download),
+        )
         .layer(DefaultBodyLimit::max(MAX_UPLOAD))
 }
 
 fn failure(err: SpeechError) -> HTTPException {
     let status = match err {
         SpeechError::BadAudio(_) => 400,
+        SpeechError::UnknownModel(_) => 404,
+        SpeechError::Conflict(_) => 409,
+        SpeechError::Cancelled => 499,
         SpeechError::NotInstalled | SpeechError::NoModel => 503,
         SpeechError::Failed(_) => {
             tracing::error!(target: LOGGER, "{err}");
@@ -68,8 +126,8 @@ fn failure(err: SpeechError) -> HTTPException {
     path = "/v1/audio/transcriptions",
     tag = "audio",
     summary = "Transcribe a recording",
-    description = "Multipart form with `file`, a WAV recording (16, 24 or 32-bit PCM, or 32-bit float; any rate, any channels; up to two minutes). The language is detected. Runs on this machine.",
-    responses((status = 200, description = "OK", body = TranscriptionResponse), (status = 400, description = "Not a WAV file this reads"), (status = 422, description = "No file"), (status = 500, description = "Server error"), (status = 503, description = "Speech to text is not available"))
+    description = "Multipart form with `file`, a WAV recording (16, 24 or 32-bit PCM, or 32-bit float; any rate, any channels; up to two minutes), and optionally `model`, a speech model id. The language is detected. Runs on this machine.",
+    responses((status = 200, description = "OK", body = TranscriptionResponse), (status = 400, description = "Not a WAV file this reads"), (status = 404, description = "No such model"), (status = 422, description = "No file"), (status = 500, description = "Server error"), (status = 503, description = "Speech to text is not available"))
 )]
 pub async fn create_transcription(
     multipart: Result<Multipart, MultipartRejection>,
@@ -77,8 +135,10 @@ pub async fn create_transcription(
     let form = read_form(multipart).await?;
     form.require(&["file"])?;
     let file = form.get("file").cloned().unwrap_or_default();
+    let model = form.get("model").map(|f| f.text());
     let result = run_blocking(move || {
-        speech::decode_wav(&file.data).and_then(|samples| speech::transcribe(&samples))
+        speech::decode_wav(&file.data)
+            .and_then(|samples| speech::transcribe(&samples, model.as_deref()))
     })
     .await?;
     result
@@ -92,11 +152,16 @@ pub async fn create_transcription(
     path = "/v1/audio/status",
     tag = "audio",
     summary = "Whether speech to text is available",
-    description = "",
-    responses((status = 200, description = "OK", body = AudioStatusResponse), (status = 500, description = "Server error"))
+    description = "For `model`, or the default.",
+    params(ModelQuery),
+    responses((status = 200, description = "OK", body = AudioStatusResponse), (status = 404, description = "No such model"), (status = 500, description = "Server error"))
 )]
-pub async fn get_audio_status() -> Result<Json<AudioStatusResponse>, HTTPException> {
-    let status = run_blocking(speech::status).await?;
+pub async fn get_audio_status(
+    Query(query): Query<ModelQuery>,
+) -> Result<Json<AudioStatusResponse>, HTTPException> {
+    let status = run_blocking(move || speech::status(query.model.as_deref()))
+        .await?
+        .map_err(failure)?;
     Ok(Json(AudioStatusResponse {
         available: status.available,
         model_ready: status.model_ready,
@@ -109,13 +174,159 @@ pub async fn get_audio_status() -> Result<Json<AudioStatusResponse>, HTTPExcepti
     path = "/v1/audio/prepare",
     tag = "audio",
     summary = "Get speech to text ready",
-    description = "Downloads the speech model the first time (about 60 MB) and loads it. Answers when it is ready.",
-    responses((status = 200, description = "OK", body = AudioStatusResponse), (status = 500, description = "Server error"), (status = 503, description = "Speech to text is not available"))
+    description = "Downloads `model` (or the default) if it isn't here yet and loads it. Answers when it is ready.",
+    params(ModelQuery),
+    responses((status = 200, description = "OK", body = AudioStatusResponse), (status = 404, description = "No such model"), (status = 500, description = "Server error"), (status = 503, description = "Speech to text is not available"))
 )]
-pub async fn prepare_audio() -> Result<Json<AudioStatusResponse>, HTTPException> {
-    run_blocking(speech::prepare).await?.map_err(failure)?;
+pub async fn prepare_audio(
+    Query(query): Query<ModelQuery>,
+) -> Result<Json<AudioStatusResponse>, HTTPException> {
+    run_blocking(move || speech::prepare(query.model.as_deref()))
+        .await?
+        .map_err(failure)?;
     Ok(Json(AudioStatusResponse {
         available: true,
         model_ready: true,
     }))
+}
+
+/// `GET /v1/audio/models` — the speech models on offer.
+#[utoipa::path(
+    get,
+    path = "/v1/audio/models",
+    tag = "audio",
+    summary = "List speech models",
+    description = "Smallest first; the default ships with the app.",
+    responses((status = 200, description = "OK", body = Vec<SpeechModelResponse>), (status = 500, description = "Server error"))
+)]
+pub async fn list_speech_models() -> Result<Json<Vec<SpeechModelResponse>>, HTTPException> {
+    let models = run_blocking(speech::models).await?;
+    Ok(Json(models.into_iter().map(Into::into).collect()))
+}
+
+fn model_response(id: &str) -> Option<SpeechModelResponse> {
+    speech::models()
+        .into_iter()
+        .find(|m| m.model.id == id)
+        .map(Into::into)
+}
+
+/// How often a download reports its progress.
+const PROGRESS_EVERY: Duration = Duration::from_millis(250);
+/// Silence after which a keepalive is sent, so the stream isn't timed out.
+const KEEPALIVE_AFTER: Duration = Duration::from_secs(5);
+
+/// `POST /v1/audio/models/{id}/download` — fetch a speech model, with progress.
+#[utoipa::path(
+    post,
+    path = "/v1/audio/models/{id}/download",
+    tag = "audio",
+    summary = "Download a speech model",
+    description = "An SSE stream: `progress` events (`downloaded`, `total`, `percent`), then one of `completed` (with `model`), `cancelled` or `error` (`code`, `message`). The file is kept only if its checksum matches. The download goes on if the stream is closed.",
+    params(("id" = String, Path, description = "Speech model id")),
+    responses((status = 200, description = "Progress as an SSE stream", content_type = "text/event-stream"), (status = 404, description = "No such model"), (status = 409, description = "Already downloading"))
+)]
+pub async fn download_speech_model(Path(id): Path<String>) -> Result<Response, HTTPException> {
+    let model = speech::find_model(Some(&id)).map_err(failure)?;
+    if speech::is_downloading(model.id) {
+        return Err(failure(SpeechError::Conflict(format!(
+            "{} is already downloading.",
+            model.label
+        ))));
+    }
+    let base_url = AppSettings::new().speech_model_base_url;
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<(u64, u64)>();
+    let task = tokio::task::spawn_blocking(move || {
+        let last: Mutex<Option<Instant>> = Mutex::new(None);
+        speech::download_model(model, &base_url, move |done, total| {
+            let mut last = last.lock();
+            let due = last.is_none_or(|t| t.elapsed() >= PROGRESS_EVERY) || done == total;
+            if due {
+                *last = Some(Instant::now());
+                let _ = tx.send((done, total));
+            }
+        })
+    });
+
+    let stream = async_stream::stream! {
+        yield sse_event(
+            &json!({"status": "downloading", "downloaded": 0, "total": model.bytes, "percent": 0.0}),
+            "progress",
+        );
+        loop {
+            match tokio::time::timeout(KEEPALIVE_AFTER, rx.recv()).await {
+                Ok(Some((done, total))) => {
+                    let percent = if total > 0 { (done as f64 / total as f64 * 1000.0).round() / 10.0 } else { 0.0 };
+                    yield sse_event(
+                        &json!({"status": "downloading", "downloaded": done, "total": total, "percent": percent}),
+                        "progress",
+                    );
+                }
+                // The sender went with the download: it has finished.
+                Ok(None) => break,
+                Err(_) => yield ": keepalive\n\n".to_string(),
+            }
+        }
+        let outcome = task.await.unwrap_or_else(|e| Err(SpeechError::Failed(e.to_string())));
+        yield match outcome {
+            Ok(_) => sse_event(
+                &json!({"status": "completed", "model": model_response(model.id)}),
+                "completed",
+            ),
+            Err(SpeechError::Cancelled) => sse_event(
+                &json!({"status": "cancelled", "message": format!("Download of {} cancelled.", model.label)}),
+                "cancelled",
+            ),
+            Err(e) => {
+                let code = failure(e.clone()).status_code;
+                sse_event(&json!({"status": "error", "code": code, "message": e.to_string()}), "error")
+            }
+        };
+    };
+    Ok(sse_response(stream))
+}
+
+/// `DELETE /v1/audio/models/{id}/download` — stop a download under way.
+#[utoipa::path(
+    delete,
+    path = "/v1/audio/models/{id}/download",
+    tag = "audio",
+    summary = "Cancel a speech model download",
+    description = "The download's stream ends with a `cancelled` event and nothing is kept.",
+    params(("id" = String, Path, description = "Speech model id")),
+    responses((status = 200, description = "OK"), (status = 404, description = "No such model, or nothing downloading"))
+)]
+pub async fn cancel_speech_model_download(
+    Path(id): Path<String>,
+) -> Result<Json<serde_json::Value>, HTTPException> {
+    let model = speech::find_model(Some(&id)).map_err(failure)?;
+    if !speech::cancel_download(model.id) {
+        return Err(HTTPException::new(
+            404,
+            format!("{} isn't downloading.", model.label),
+        ));
+    }
+    Ok(Json(json!({"cancelled": true})))
+}
+
+/// `DELETE /v1/audio/models/{id}` — remove a downloaded speech model.
+#[utoipa::path(
+    delete,
+    path = "/v1/audio/models/{id}",
+    tag = "audio",
+    summary = "Remove a speech model",
+    description = "Frees the disk space; it can be downloaded again. The model shipped with the app stays.",
+    params(("id" = String, Path, description = "Speech model id")),
+    responses((status = 200, description = "OK", body = SpeechModelResponse), (status = 404, description = "No such model"), (status = 409, description = "Shipped with the app, or downloading"))
+)]
+pub async fn delete_speech_model(
+    Path(id): Path<String>,
+) -> Result<Json<SpeechModelResponse>, HTTPException> {
+    let id2 = id.clone();
+    run_blocking(move || speech::delete_model(&id2))
+        .await?
+        .map_err(failure)?;
+    model_response(&id)
+        .map(Json)
+        .ok_or_else(|| failure(SpeechError::UnknownModel(id)))
 }
