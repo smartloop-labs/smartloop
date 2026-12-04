@@ -177,9 +177,12 @@ fn fake_model(id: &str, body: &[u8]) -> &'static speech::SpeechModel {
     Box::leak(Box::new(speech::SpeechModel {
         id: Box::leak(id.to_string().into_boxed_str()),
         label: "Fake",
+        kind: speech::Kind::Transcribe,
         file: Box::leak(format!("ggml-{id}.bin").into_boxed_str()),
+        url: "",
         bytes: body.len() as u64,
         sha256: Box::leak(hex::encode(Sha256::digest(body)).into_boxed_str()),
+        extras: &[],
     }))
 }
 
@@ -201,7 +204,7 @@ async fn test_a_download_is_kept_once_its_checksum_matches() {
     let model = fake_model("dl-ok", &body);
     let server = serving(model.file, body).await;
     let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
-    let url = format!("{}/{}", server.uri(), model.file);
+    let url = server.uri();
     let record = Arc::clone(&seen);
     let path = tokio::task::spawn_blocking(move || {
         speech::download_from(model, &[url], move |done, total| {
@@ -225,10 +228,7 @@ async fn test_a_file_that_does_not_match_is_dropped_for_the_next_source() {
     let model = fake_model("dl-mirror", &body);
     let bad = serving(model.file, vec![2u8; 4096]).await;
     let good = serving(model.file, body).await;
-    let sources = [
-        format!("{}/{}", bad.uri(), model.file),
-        format!("{}/{}", good.uri(), model.file),
-    ];
+    let sources = [bad.uri(), good.uri()];
     let path = tokio::task::spawn_blocking(move || speech::download_from(model, &sources, |_, _| {}))
         .await
         .unwrap()
@@ -242,7 +242,7 @@ async fn test_no_source_with_the_right_file_is_no_model_and_leaves_nothing() {
     let _home = speech_home();
     let model = fake_model("dl-none", b"the real thing");
     let bad = serving(model.file, b"something else".to_vec()).await;
-    let url = format!("{}/{}", bad.uri(), model.file);
+    let url = bad.uri();
     let result = tokio::task::spawn_blocking(move || speech::download_from(model, &[url], |_, _| {}))
         .await
         .unwrap();
@@ -263,7 +263,7 @@ async fn test_a_cancelled_download_stops_and_keeps_nothing() {
     let body = vec![3u8; 2_000_000];
     let model = fake_model("dl-cancel", &body);
     let server = serving(model.file, body).await;
-    let url = format!("{}/{}", server.uri(), model.file);
+    let url = server.uri();
     let result = tokio::task::spawn_blocking(move || {
         speech::download_from(model, &[url], |done, _| {
             if done > 0 {
@@ -282,7 +282,7 @@ async fn test_a_cancelled_download_stops_and_keeps_nothing() {
 #[serial]
 async fn test_the_models_on_offer_are_listed_smallest_first() {
     let _home = speech_home();
-    let response = get("/v1/audio/models").await;
+    let response = get("/v1/audio/models?kind=transcribe").await;
     assert_eq!(response.status_code(), 200);
     let models = response.json();
     let ids: Vec<&str> = models
@@ -365,3 +365,24 @@ async fn test_a_named_model_reaches_the_transcriber() {
     assert_eq!(response.status_code(), 200);
     assert_eq!(response.json()["model_ready"], true);
 }
+
+#[tokio::test]
+#[serial]
+async fn test_the_read_aloud_models_are_listed_by_their_kind() {
+    let _home = speech_home();
+    let response = get("/v1/audio/models?kind=speak").await;
+    let listed = response.json();
+    let models = listed.as_array().unwrap();
+    assert_eq!(models.len(), 1);
+    assert_eq!(models[0]["id"], "kokoro");
+    assert_eq!(models[0]["kind"], "speak");
+    assert_eq!(models[0]["default"], true);
+    // The network, both dictionaries and the voice.
+    assert_eq!(models[0]["bytes"], 86_033_585u64 + 3_000_469 + 3_099_517 + 522_240);
+
+    let response = get("/v1/audio/models").await;
+    let every = response.json();
+    assert_eq!(every.as_array().unwrap().len(), 4);
+    assert_eq!(get("/v1/audio/models?kind=sing").await.status_code(), 400);
+}
+

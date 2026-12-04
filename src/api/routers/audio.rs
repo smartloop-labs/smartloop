@@ -13,6 +13,10 @@
 //! Each takes the Whisper model to use (`model`, the default when left out).
 //! `/v1/audio/models` lists the ones on offer; a larger one is downloaded
 //! with progress, cancelled, or removed again there.
+//!
+//! Read-aloud models (Kokoro) are listed beside Whisper's with `kind`
+//! "speak" (`?kind=` filters), and are prepared, downloaded and removed by
+//! the same routes.
 
 use std::time::{Duration, Instant};
 
@@ -26,7 +30,7 @@ use parking_lot::Mutex;
 use serde_json::json;
 
 use crate::config::AppSettings;
-use crate::speech::{self, ModelInfo, SpeechError};
+use crate::speech::{self, Kind, ModelInfo, SpeechError};
 
 use super::_errors::{HTTPException, read_form, run_blocking};
 use super::init::{sse_event, sse_response};
@@ -60,12 +64,22 @@ pub struct ModelQuery {
     pub model: Option<String>,
 }
 
+/// Which models to list.
+#[derive(Debug, Clone, Deserialize, Default, utoipa::IntoParams)]
+#[into_params(parameter_in = Query)]
+pub struct ModelsQuery {
+    /// `transcribe` (Whisper) or `speak` (read aloud); every kind when left out.
+    pub kind: Option<String>,
+}
+
 /// A speech model on offer and where it stands on this machine.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, utoipa::ToSchema)]
 pub struct SpeechModelResponse {
     pub id: String,
     pub label: String,
-    /// Download size.
+    /// `transcribe` or `speak`.
+    pub kind: String,
+    /// Download size, every file together.
     pub bytes: u64,
     /// On disk, ready to use.
     pub downloaded: bool,
@@ -81,11 +95,12 @@ impl From<ModelInfo> for SpeechModelResponse {
         SpeechModelResponse {
             id: info.model.id.to_string(),
             label: info.model.label.to_string(),
-            bytes: info.model.bytes,
+            kind: info.model.kind.as_str().to_string(),
+            bytes: info.model.total_bytes(),
             downloaded: info.downloaded,
             bundled: info.bundled,
             downloading: info.downloading,
-            default: info.model.id == speech::DEFAULT_MODEL,
+            default: info.model.id == info.model.kind.default_model(),
         }
     }
 }
@@ -196,16 +211,25 @@ pub async fn prepare_audio(
     path = "/v1/audio/models",
     tag = "audio",
     summary = "List speech models",
-    description = "Smallest first; the default ships with the app.",
-    responses((status = 200, description = "OK", body = Vec<SpeechModelResponse>), (status = 500, description = "Server error"))
+    description = "Smallest first within each kind; the default of each kind ships with the app. `kind` filters to `transcribe` or `speak`.",
+    params(ModelsQuery),
+    responses((status = 200, description = "OK", body = Vec<SpeechModelResponse>), (status = 400, description = "No such kind"), (status = 500, description = "Server error"))
 )]
-pub async fn list_speech_models() -> Result<Json<Vec<SpeechModelResponse>>, HTTPException> {
-    let models = run_blocking(speech::models).await?;
+pub async fn list_speech_models(
+    Query(query): Query<ModelsQuery>,
+) -> Result<Json<Vec<SpeechModelResponse>>, HTTPException> {
+    let kind = match query.kind.as_deref().map(str::trim).filter(|k| !k.is_empty()) {
+        None => None,
+        Some(k) => Some(Kind::parse(k).ok_or_else(|| {
+            HTTPException::new(400, format!("There is no kind of speech model called {k}."))
+        })?),
+    };
+    let models = run_blocking(move || speech::models(kind)).await?;
     Ok(Json(models.into_iter().map(Into::into).collect()))
 }
 
 fn model_response(id: &str) -> Option<SpeechModelResponse> {
-    speech::models()
+    speech::models(None)
         .into_iter()
         .find(|m| m.model.id == id)
         .map(Into::into)
@@ -250,7 +274,7 @@ pub async fn download_speech_model(Path(id): Path<String>) -> Result<Response, H
 
     let stream = async_stream::stream! {
         yield sse_event(
-            &json!({"status": "downloading", "downloaded": 0, "total": model.bytes, "percent": 0.0}),
+            &json!({"status": "downloading", "downloaded": 0, "total": model.total_bytes(), "percent": 0.0}),
             "progress",
         );
         loop {

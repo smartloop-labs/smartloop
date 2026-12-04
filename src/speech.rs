@@ -1,4 +1,4 @@
-//! Speech to text.
+//! Speech to text, and reading text aloud.
 //!
 //! Whisper runs in a program of its own, `slp-speech` (the `speech/` crate),
 //! because whisper.cpp and llama.cpp each carry a copy of ggml and cannot be
@@ -12,6 +12,12 @@
 //! workspace's `models/speech/`, beside the embedding model, by the shared
 //! model downloader, from our
 //! bucket or else Hugging Face, and kept only if their SHA-256 matches.
+//!
+//! Reading aloud is the same program started with `--voice` (Kokoro, run by
+//! ONNX Runtime, which carries no ggml).  Its model is several files (the
+//! network, two pronunciation dictionaries and a voice), listed in
+//! [`MODELS`] with [`Kind::Speak`] and kept beside the Whisper models, so it
+//! is bundled, downloaded, counted and removed the same way.
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
@@ -93,54 +99,180 @@ impl std::error::Error for SpeechError {}
 /// Hugging Face's copies of whisper.cpp's models, tried after our bucket.
 pub const HF_BASE_URL: &str = "https://huggingface.co/ggerganov/whisper.cpp/resolve/main";
 
-/// A Whisper model that can be chosen.
+/// What a model does.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct SpeechModel {
-    pub id: &'static str,
-    pub label: &'static str,
+pub enum Kind {
+    /// Speech to text (Whisper).
+    Transcribe,
+    /// Text to speech (Kokoro).
+    Speak,
+}
+
+impl Kind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Kind::Transcribe => "transcribe",
+            Kind::Speak => "speak",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Kind> {
+        match s {
+            "transcribe" => Some(Kind::Transcribe),
+            "speak" => Some(Kind::Speak),
+            _ => None,
+        }
+    }
+
+    /// The model used when none is named.
+    pub fn default_model(self) -> &'static str {
+        match self {
+            Kind::Transcribe => DEFAULT_MODEL,
+            Kind::Speak => DEFAULT_VOICE_MODEL,
+        }
+    }
+}
+
+/// One file of a model: its name on disk (and in our bucket), where it is
+/// published besides our bucket (empty for nowhere), size and SHA-256.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ModelFile {
     pub file: &'static str,
+    pub url: &'static str,
     pub bytes: u64,
     pub sha256: &'static str,
 }
 
-/// The models on offer, smallest first.  The first is the default and the
-/// one packaged builds ship with.
+/// A speech model that can be chosen.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SpeechModel {
+    pub id: &'static str,
+    pub label: &'static str,
+    pub kind: Kind,
+    /// The main file: Whisper's ggml, Kokoro's network.
+    pub file: &'static str,
+    /// Where the main file is published besides our bucket (empty for nowhere).
+    pub url: &'static str,
+    pub bytes: u64,
+    pub sha256: &'static str,
+    /// Files needed beside the main one.
+    pub extras: &'static [ModelFile],
+}
+
+impl SpeechModel {
+    /// Every file, the main one first.
+    pub fn files(&self) -> Vec<ModelFile> {
+        let main = ModelFile {
+            file: self.file,
+            url: self.url,
+            bytes: self.bytes,
+            sha256: self.sha256,
+        };
+        std::iter::once(main).chain(self.extras.iter().copied()).collect()
+    }
+
+    /// Download size, every file together.
+    pub fn total_bytes(&self) -> u64 {
+        self.bytes + self.extras.iter().map(|f| f.bytes).sum::<u64>()
+    }
+}
+
+/// The models on offer, smallest first within each kind.  The first of each
+/// kind is its default and the one packaged builds ship with.
 pub const MODELS: &[SpeechModel] = &[
     SpeechModel {
         id: "base",
         label: "Base",
+        kind: Kind::Transcribe,
         file: "ggml-base-q5_1.bin",
+        url: "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-base-q5_1.bin",
         bytes: 59_707_625,
         sha256: "422f1ae452ade6f30a004d7e5c6a43195e4433bc370bf23fac9cc591f01a8898",
+        extras: &[],
     },
     SpeechModel {
         id: "small",
         label: "Small",
+        kind: Kind::Transcribe,
         file: "ggml-small-q5_1.bin",
+        url: "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-small-q5_1.bin",
         bytes: 190_085_487,
         sha256: "ae85e4a935d7a567bd102fe55afc16bb595bdb618e11b2fc7591bc08120411bb",
+        extras: &[],
     },
     SpeechModel {
         id: "large-v3-turbo",
         label: "Large v3 Turbo",
+        kind: Kind::Transcribe,
         file: "ggml-large-v3-turbo-q5_0.bin",
+        url: "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-large-v3-turbo-q5_0.bin",
         bytes: 574_041_195,
         sha256: "394221709cd5ad1f40c46e6031ca61bce88931e6e088c188294c6d5a55ffa7e2",
+        extras: &[],
+    },
+    SpeechModel {
+        id: "kokoro",
+        label: "Base",
+        kind: Kind::Speak,
+        // int8 weights, fp16 elsewhere: a quarter of fp32's size, as clear
+        // and faster on the CPU.
+        file: "kokoro-q8f16.onnx",
+        url: "https://huggingface.co/onnx-community/Kokoro-82M-v1.0-ONNX/resolve/1939ad2a8e416c0acfeecc08a694d14ef25f2231/onnx/model_q8f16.onnx",
+        bytes: 86_033_585,
+        sha256: "04c658aec1b6008857c2ad10f8c589d4180d0ec427e7e6118ceb487e215c3cd0",
+        extras: KOKORO_SHARED,
+    },
+];
+
+/// Kokoro's dictionaries and its one voice so far.
+const KOKORO_SHARED: &[ModelFile] = &[
+    ModelFile {
+        file: "kokoro-us_gold.json",
+        url: "https://raw.githubusercontent.com/hexgrad/misaki/fba1236595f2d2bf21d414ba6e57d25256afada3/misaki/data/us_gold.json",
+        bytes: 3_000_469,
+        sha256: "dc414872a49a28ae6c141463d502fd945f3b2fde040484fdc47d00cc4612686f",
+    },
+    ModelFile {
+        file: "kokoro-us_silver.json",
+        url: "https://raw.githubusercontent.com/hexgrad/misaki/fba1236595f2d2bf21d414ba6e57d25256afada3/misaki/data/us_silver.json",
+        bytes: 3_099_517,
+        sha256: "de8f67be911bb6c659187b4a65fd966b6a30e56350e0f790d763210b053ac475",
+    },
+    ModelFile {
+        file: "kokoro-voices-af_heart.bin",
+        url: "https://huggingface.co/onnx-community/Kokoro-82M-v1.0-ONNX/resolve/1939ad2a8e416c0acfeecc08a694d14ef25f2231/voices/af_heart.bin",
+        bytes: 522_240,
+        sha256: "d583ccff3cdca2f7fae535cb998ac07e9fcb90f09737b9a41fa2734ec44a8f0b",
     },
 ];
 
 pub const DEFAULT_MODEL: &str = "base";
+pub const DEFAULT_VOICE_MODEL: &str = "kokoro";
 
-/// The model for `id`; none or blank is the default.
+/// The model for `id`; none or blank is the default speech-to-text model.
 pub fn find_model(id: Option<&str>) -> Result<&'static SpeechModel, SpeechError> {
+    find_model_of(id, Kind::Transcribe)
+}
+
+/// The model for `id`, of any kind; none or blank is `kind`'s default.
+fn find_model_of(id: Option<&str>, kind: Kind) -> Result<&'static SpeechModel, SpeechError> {
     let id = id
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .unwrap_or(DEFAULT_MODEL);
+        .unwrap_or(kind.default_model());
     MODELS
         .iter()
         .find(|m| m.id == id)
         .ok_or_else(|| SpeechError::UnknownModel(id.to_string()))
+}
+
+/// The model for `id` that is of `kind`; one of the other kind is unknown here.
+fn find_kind(id: Option<&str>, kind: Kind) -> Result<&'static SpeechModel, SpeechError> {
+    let model = find_model_of(id, kind)?;
+    if model.kind != kind {
+        return Err(SpeechError::UnknownModel(model.id.to_string()));
+    }
+    Ok(model)
 }
 
 /// Something that turns samples into text (test seam for the program).
@@ -155,7 +287,7 @@ pub fn set_transcriber(transcriber: Option<Transcriber>) {
 
 /// The running program and the two ends of its pipe.
 struct Engine {
-    /// The model file it loaded.
+    /// The main model file it loaded.
     model: PathBuf,
     child: Child,
     input: ChildStdin,
@@ -170,8 +302,18 @@ impl Drop for Engine {
     }
 }
 
+/// One program for speech to text, another for reading aloud, so neither
+/// unloads the other's model.
 static ENGINE: Lazy<Mutex<Option<Engine>>> = Lazy::new(|| Mutex::new(None));
+static VOICE_ENGINE: Lazy<Mutex<Option<Engine>>> = Lazy::new(|| Mutex::new(None));
 static REAPER: std::sync::Once = std::sync::Once::new();
+
+fn slot(kind: Kind) -> &'static Mutex<Option<Engine>> {
+    match kind {
+        Kind::Transcribe => &ENGINE,
+        Kind::Speak => &VOICE_ENGINE,
+    }
+}
 
 /// `SLP_SPEECH_BIN`, else `slp-speech` beside this executable.
 pub fn program_path() -> Option<PathBuf> {
@@ -191,23 +333,35 @@ pub fn program_path() -> Option<PathBuf> {
     path.is_file().then_some(path)
 }
 
-/// A copy shipped beside the executable.
-fn bundled_path(model: &SpeechModel) -> Option<PathBuf> {
+/// A copy of `file` shipped beside the executable.
+fn bundled_file(file: &str) -> Option<PathBuf> {
     let exe = std::env::current_exe().ok()?;
-    let path = exe.parent()?.join(BUNDLE_SUBDIR).join(model.file);
+    let path = exe.parent()?.join(BUNDLE_SUBDIR).join(file);
     path.is_file().then_some(path)
 }
 
-/// Where a download of `model` is kept; `None` before there is a workspace.
-pub fn cached_path(model: &SpeechModel) -> Option<PathBuf> {
+/// Where a download of `file` is kept; `None` before there is a workspace.
+fn cached_file(file: &str) -> Option<PathBuf> {
     let (_, workspace_dir) = Workspace::stored_location()?;
-    Some(Path::new(&workspace_dir).join(CACHE_SUBDIR).join(model.file))
+    Some(Path::new(&workspace_dir).join(CACHE_SUBDIR).join(file))
 }
 
-/// The model if it is already on this machine: `SLP_SPEECH_MODEL` (in place
-/// of the default), a copy shipped beside the executable, or a whole download.
-pub fn local_model_path(model: &SpeechModel) -> Option<PathBuf> {
-    if model.id == DEFAULT_MODEL {
+/// The main file shipped beside the executable.
+fn bundled_path(model: &SpeechModel) -> Option<PathBuf> {
+    bundled_file(model.file)
+}
+
+/// Where a download of `model`'s main file is kept; `None` before there is a
+/// workspace.
+pub fn cached_path(model: &SpeechModel) -> Option<PathBuf> {
+    cached_file(model.file)
+}
+
+/// `part` of `model` if it is on this machine: `SLP_SPEECH_MODEL` (in place
+/// of the default Whisper model), a copy shipped beside the executable, or a
+/// whole download.
+fn local_file(model: &SpeechModel, part: &ModelFile) -> Option<PathBuf> {
+    if model.id == DEFAULT_MODEL && part.file == model.file {
         if let Ok(path) = std::env::var("SLP_SPEECH_MODEL") {
             if !path.is_empty() {
                 let path = PathBuf::from(path);
@@ -215,20 +369,31 @@ pub fn local_model_path(model: &SpeechModel) -> Option<PathBuf> {
             }
         }
     }
-    if let Some(path) = bundled_path(model) {
+    if let Some(path) = bundled_file(part.file) {
         return Some(path);
     }
-    cached_path(model).filter(|cached| {
-        std::fs::metadata(cached).is_ok_and(|m| m.is_file() && m.len() == model.bytes)
+    cached_file(part.file).filter(|cached| {
+        std::fs::metadata(cached).is_ok_and(|m| m.is_file() && m.len() == part.bytes)
     })
 }
 
-/// The model, downloaded first if it isn't here yet.  Blocking.
-fn model_path(model: &'static SpeechModel) -> Result<PathBuf, SpeechError> {
-    if let Some(path) = local_model_path(model) {
-        return Ok(path);
+/// Every file of `model`, the main one first, if all are on this machine.
+pub fn local_files(model: &SpeechModel) -> Option<Vec<PathBuf>> {
+    model.files().iter().map(|part| local_file(model, part)).collect()
+}
+
+/// The main file of `model` if the whole model is on this machine.
+pub fn local_model_path(model: &SpeechModel) -> Option<PathBuf> {
+    local_files(model).map(|files| files[0].clone())
+}
+
+/// Every file of the model, downloaded first if need be.  Blocking.
+fn model_files(model: &'static SpeechModel) -> Result<Vec<PathBuf>, SpeechError> {
+    if let Some(files) = local_files(model) {
+        return Ok(files);
     }
-    download_model(model, &AppSettings::new().speech_model_base_url, |_, _| {})
+    download_model(model, &AppSettings::new().speech_model_base_url, |_, _| {})?;
+    local_files(model).ok_or(SpeechError::NoModel)
 }
 
 /// The key a speech model's download goes by in the shared cancel registry.
@@ -257,28 +422,27 @@ impl Drop for Registration {
     }
 }
 
-/// Fetch `model` into the cache from `base_url`, else Hugging Face, keeping
-/// it only if its SHA-256 matches.  `on_progress` is handed bytes so far and
-/// the total.  Blocking.
+/// Fetch `model` into the cache from `base_url`, else where each file is
+/// published, keeping a file only if its SHA-256 matches.  `on_progress` is
+/// handed bytes so far and the total.  Blocking.
 pub fn download_model(
     model: &'static SpeechModel,
     base_url: &str,
     on_progress: impl Fn(u64, u64) + Send + Sync + 'static,
 ) -> Result<PathBuf, SpeechError> {
-    let mut sources: Vec<String> = Vec::new();
-    for base in [base_url, HF_BASE_URL] {
-        let url = format!("{}/{}", base.trim_end_matches('/'), model.file);
-        if !base.is_empty() && !sources.contains(&url) {
-            sources.push(url);
-        }
-    }
-    download_from(model, &sources, on_progress)
+    let bases: Vec<String> = [base_url]
+        .into_iter()
+        .filter(|b| !b.is_empty())
+        .map(str::to_string)
+        .collect();
+    download_from(model, &bases, on_progress)
 }
 
-/// [`download_model`] from these URLs, tried in turn.  Blocking.
+/// [`download_model`] from these base URLs, tried in turn for each file
+/// before the place it is published.  Blocking.
 pub fn download_from(
     model: &'static SpeechModel,
-    sources: &[String],
+    bases: &[String],
     on_progress: impl Fn(u64, u64) + Send + Sync + 'static,
 ) -> Result<PathBuf, SpeechError> {
     if let Some(path) = local_model_path(model) {
@@ -304,51 +468,78 @@ pub fn download_from(
         Arc::new(get_logger(LOG_TARGET)),
         Some(token.clone()),
     );
-    let progress = Arc::new(move |p: DownloadProgress| on_progress(p.downloaded, p.total));
+    let total = model.total_bytes();
+    let on_progress = Arc::new(on_progress);
+    let mut done_before = 0u64;
 
-    for url in sources {
-        let artifacts = IndexMap::from([(model.file.to_string(), url.clone())]);
-        let outcome = downloader.download_artifacts(
-            &artifacts,
-            &dir,
-            Some(progress.clone()),
-            "[speech]",
-            &dir,
-            model.label,
-        );
-        match outcome {
-            Ok(_) => match sha256_of(&target) {
-                Ok(sum) if sum == model.sha256 => {
-                    tracing::info!(target: LOG_TARGET, "[speech] downloaded {} from {url}", model.file);
-                    return Ok(target);
+    for part in model.files() {
+        if local_file(model, &part).is_some() {
+            done_before += part.bytes;
+            on_progress(done_before, total);
+            continue;
+        }
+        let path = dir.join(part.file);
+        let mut sources: Vec<String> = bases
+            .iter()
+            .map(|base| format!("{}/{}", base.trim_end_matches('/'), part.file))
+            .collect();
+        if !part.url.is_empty() && !sources.iter().any(|u| u == part.url) {
+            sources.push(part.url.to_string());
+        }
+        let report = Arc::clone(&on_progress);
+        let progress = Arc::new(move |p: DownloadProgress| report(done_before + p.downloaded, total));
+        let mut fetched = false;
+        for url in &sources {
+            let artifacts = IndexMap::from([(part.file.to_string(), url.clone())]);
+            let outcome = downloader.download_artifacts(
+                &artifacts,
+                &dir,
+                Some(progress.clone()),
+                "[speech]",
+                &dir,
+                model.label,
+            );
+            match outcome {
+                Ok(_) => match sha256_of(&path) {
+                    Ok(sum) if sum == part.sha256 => {
+                        tracing::info!(target: LOG_TARGET, "[speech] downloaded {} from {url}", part.file);
+                        fetched = true;
+                        break;
+                    }
+                    Ok(_) => {
+                        tracing::warn!(target: LOG_TARGET, "[speech] {} from {url} does not match its checksum", part.file);
+                        let _ = std::fs::remove_file(&path);
+                    }
+                    Err(e) => tracing::warn!(target: LOG_TARGET, "[speech] could not read {}: {e}", part.file),
+                },
+                Err(e) if e.is_cancelled() && token.interrupted() => {
+                    // Shutting down: the bytes stay for the next try to resume.
+                    return Err(SpeechError::Failed(
+                        "the download was interrupted because the server is shutting down".into(),
+                    ));
                 }
-                Ok(_) => {
-                    tracing::warn!(target: LOG_TARGET, "[speech] {} from {url} does not match its checksum", model.file);
-                    let _ = std::fs::remove_file(&target);
+                // A cancel can land after the last byte, with the file already
+                // in place; nothing of the model is kept either way.
+                Err(e) if e.is_cancelled() => {
+                    for part in model.files() {
+                        let _ = discard_partial_file(&dir, part.file);
+                        let _ = std::fs::remove_file(dir.join(part.file));
+                    }
+                    return Err(SpeechError::Cancelled);
                 }
-                Err(e) => tracing::warn!(target: LOG_TARGET, "[speech] could not read {}: {e}", model.file),
-            },
-            Err(e) if e.is_cancelled() && token.interrupted() => {
-                // Shutting down: the bytes stay for the next try to resume.
-                return Err(SpeechError::Failed(
-                    "the download was interrupted because the server is shutting down".into(),
-                ));
-            }
-            // A cancel can land after the last byte, with the file already
-            // in place; nothing is kept either way.
-            Err(e) if e.is_cancelled() => {
-                let _ = discard_partial_file(&dir, model.file);
-                let _ = std::fs::remove_file(&target);
-                return Err(SpeechError::Cancelled);
-            }
-            // Not every source has every model (our bucket only has the
-            // default), so a miss here is the next source's turn.
-            Err(e) => {
-                tracing::warn!(target: LOG_TARGET, "[speech] could not download {} from {url}: {e}", model.file);
+                // Not every source has every file (our bucket only has the
+                // defaults), so a miss here is the next source's turn.
+                Err(e) => {
+                    tracing::warn!(target: LOG_TARGET, "[speech] could not download {} from {url}: {e}", part.file);
+                }
             }
         }
+        if !fetched {
+            return Err(SpeechError::NoModel);
+        }
+        done_before += part.bytes;
     }
-    Err(SpeechError::NoModel)
+    local_model_path(model).ok_or(SpeechError::NoModel)
 }
 
 /// The hex SHA-256 of the file at `path`.
@@ -375,7 +566,13 @@ pub fn delete_model(id: &str) -> Result<(), SpeechError> {
             model.label
         )));
     }
-    let Some(cached) = cached_path(model).filter(|c| c.is_file()) else {
+    let cached: Vec<PathBuf> = model
+        .files()
+        .iter()
+        .filter_map(|part| cached_file(part.file))
+        .filter(|path| path.is_file())
+        .collect();
+    if cached.is_empty() {
         if bundled_path(model).is_some() {
             return Err(SpeechError::Conflict(format!(
                 "{} comes with the app and can't be removed.",
@@ -383,14 +580,17 @@ pub fn delete_model(id: &str) -> Result<(), SpeechError> {
             )));
         }
         return Ok(());
-    };
+    }
     {
-        let mut engine = ENGINE.lock();
-        if engine.as_ref().is_some_and(|e| e.model == cached) {
+        let mut engine = slot(model.kind).lock();
+        if engine.as_ref().is_some_and(|e| cached.contains(&e.model)) {
             *engine = None;
         }
     }
-    std::fs::remove_file(&cached).map_err(|e| SpeechError::Failed(e.to_string()))
+    for path in cached {
+        std::fs::remove_file(&path).map_err(|e| SpeechError::Failed(e.to_string()))?;
+    }
+    Ok(())
 }
 
 /// A model on offer and where it stands on this machine.
@@ -404,16 +604,28 @@ pub struct ModelInfo {
     pub downloading: bool,
 }
 
-pub fn models() -> Vec<ModelInfo> {
+/// The models on offer, of `kind` or of every kind.
+pub fn models(kind: Option<Kind>) -> Vec<ModelInfo> {
     MODELS
         .iter()
+        .filter(|model| kind.is_none_or(|k| model.kind == k))
         .map(|model| ModelInfo {
             model,
-            downloaded: local_model_path(model).is_some(),
+            downloaded: local_files(model).is_some(),
             bundled: bundled_path(model).is_some(),
             downloading: is_downloading(model.id),
         })
         .collect()
+}
+
+/// The speech-to-text models on offer.
+pub fn transcription_models() -> Vec<ModelInfo> {
+    models(Some(Kind::Transcribe))
+}
+
+/// The read-aloud models on offer.
+pub fn voice_models() -> Vec<ModelInfo> {
+    models(Some(Kind::Speak))
 }
 
 /// Whether speech can be transcribed here, and whether the model is on disk.
@@ -425,10 +637,11 @@ pub struct Status {
     pub model_ready: bool,
 }
 
-/// For the model `id` (the default when `None`).
+/// For the model `id` of either kind (the speech-to-text default when `None`).
 pub fn status(id: Option<&str>) -> Result<Status, SpeechError> {
     let model = find_model(id)?;
-    if TRANSCRIBER.lock().is_some() {
+    let stood_in = model.kind == Kind::Transcribe && TRANSCRIBER.lock().is_some();
+    if stood_in {
         return Ok(Status {
             available: true,
             model_ready: true,
@@ -436,15 +649,30 @@ pub fn status(id: Option<&str>) -> Result<Status, SpeechError> {
     }
     Ok(Status {
         available: program_path().is_some(),
-        model_ready: local_model_path(model).is_some(),
+        model_ready: local_files(model).is_some(),
     })
 }
 
-fn start(program: &Path, model: &Path) -> Result<Engine, SpeechError> {
+/// The program's arguments for `model`, whose files are `files`.
+fn program_args(model: &SpeechModel, files: &[PathBuf]) -> Vec<std::ffi::OsString> {
+    match model.kind {
+        Kind::Transcribe => vec!["--model".into(), files[0].clone().into()],
+        // The network, then the dictionaries; voices are named per request.
+        Kind::Speak => vec![
+            "--voice".into(),
+            files[0].clone().into(),
+            "--dict".into(),
+            files[1].clone().into(),
+            "--dict".into(),
+            files[2].clone().into(),
+        ],
+    }
+}
+
+fn start(program: &Path, model: &Path, args: &[std::ffi::OsString]) -> Result<Engine, SpeechError> {
     let mut command = Command::new(program);
     command
-        .arg("--model")
-        .arg(model)
+        .args(args)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
@@ -531,7 +759,7 @@ fn ask(engine: &mut Engine, samples: &[f32]) -> Result<String, SpeechError> {
     reply_text(&reply)
 }
 
-/// Let go of the program once it has sat unused for [`KEEP_ALIVE`].
+/// Let go of either program once it has sat unused for [`KEEP_ALIVE`].
 fn reap_when_idle() {
     REAPER.call_once(|| {
         let _ = std::thread::Builder::new()
@@ -539,40 +767,43 @@ fn reap_when_idle() {
             .spawn(|| {
                 loop {
                     std::thread::sleep(Duration::from_secs(30));
-                    let mut engine = ENGINE.lock();
-                    if engine
-                        .as_ref()
-                        .is_some_and(|e| e.used.elapsed() >= KEEP_ALIVE)
-                    {
-                        tracing::info!(target: LOG_TARGET, "[speech] idle: stopping slp-speech");
-                        *engine = None;
+                    for slot in [&ENGINE, &VOICE_ENGINE] {
+                        let mut engine = slot.lock();
+                        if engine
+                            .as_ref()
+                            .is_some_and(|e| e.used.elapsed() >= KEEP_ALIVE)
+                        {
+                            tracing::info!(target: LOG_TARGET, "[speech] idle: stopping slp-speech");
+                            *engine = None;
+                        }
                     }
                 }
             });
     });
 }
 
-/// With the engine running `id` (fetched and loaded first if need be).
+/// With the program running `model` (fetched and loaded first if need be),
+/// handed the model's files.
 fn with_engine<T>(
-    id: Option<&str>,
-    f: impl Fn(&mut Engine) -> Result<T, SpeechError>,
+    model: &'static SpeechModel,
+    f: impl Fn(&mut Engine, &[PathBuf]) -> Result<T, SpeechError>,
 ) -> Result<T, SpeechError> {
-    let model = find_model(id)?;
     let program = program_path().ok_or(SpeechError::NotInstalled)?;
-    let model = model_path(model)?;
+    let files = model_files(model)?;
+    let main = files[0].clone();
     reap_when_idle();
-    let mut slot = ENGINE.lock();
+    let mut slot = slot(model.kind).lock();
     // Another model was asked for: let go of the one loaded.
-    if slot.as_ref().is_some_and(|e| e.model != model) {
+    if slot.as_ref().is_some_and(|e| e.model != main) {
         *slot = None;
     }
     // A program that died since it was last used is started again, once.
     for attempt in 0..2 {
         if slot.is_none() {
-            *slot = Some(start(&program, &model)?);
+            *slot = Some(start(&program, &main, &program_args(model, &files))?);
         }
         let engine = slot.as_mut().expect("engine was just started");
-        match f(engine) {
+        match f(engine, &files) {
             Ok(value) => return Ok(value),
             Err(e) => {
                 tracing::warn!(target: LOG_TARGET, "[speech] {e}");
@@ -586,14 +817,15 @@ fn with_engine<T>(
     unreachable!("the second attempt returns")
 }
 
-/// Fetch the model if it isn't here and load it, ahead of the first words.
-/// Blocking.
+/// Fetch the model (of either kind) if it isn't here and load it, ahead of
+/// first use.  Blocking.
 pub fn prepare(id: Option<&str>) -> Result<(), SpeechError> {
-    find_model(id)?;
-    if TRANSCRIBER.lock().is_some() {
+    let model = find_model(id)?;
+    let stood_in = model.kind == Kind::Transcribe && TRANSCRIBER.lock().is_some();
+    if stood_in {
         return Ok(());
     }
-    with_engine(id, |engine| {
+    with_engine(model, |engine, _| {
         engine.used = Instant::now();
         Ok(())
     })
@@ -601,7 +833,7 @@ pub fn prepare(id: Option<&str>) -> Result<(), SpeechError> {
 
 /// What `samples` (mono, [`SAMPLE_RATE`]) say.  Blocking.
 pub fn transcribe(samples: &[f32], id: Option<&str>) -> Result<String, SpeechError> {
-    find_model(id)?;
+    let model = find_kind(id, Kind::Transcribe)?;
     if samples.len() > SAMPLE_RATE as usize * MAX_SECONDS {
         return Err(SpeechError::BadAudio(format!(
             "The recording is longer than {MAX_SECONDS} seconds."
@@ -614,8 +846,9 @@ pub fn transcribe(samples: &[f32], id: Option<&str>) -> Result<String, SpeechErr
     if let Some(transcriber) = stand_in {
         return transcriber(samples);
     }
-    with_engine(id, |engine| ask(engine, samples))
+    with_engine(model, |engine, _| ask(engine, samples))
 }
+
 
 /// The samples of a WAV file, as Whisper takes them: mono at [`SAMPLE_RATE`].
 ///
@@ -841,9 +1074,21 @@ mod tests {
     }
 
     #[test]
-    fn every_model_is_bigger_than_the_one_before() {
-        assert_eq!(MODELS[0].id, DEFAULT_MODEL);
-        assert!(MODELS.windows(2).all(|w| w[0].bytes < w[1].bytes));
-        assert!(MODELS.iter().all(|m| m.sha256.len() == 64));
+    fn within_a_kind_every_model_is_bigger_than_the_one_before() {
+        for kind in [Kind::Transcribe, Kind::Speak] {
+            let of_kind: Vec<_> = MODELS.iter().filter(|m| m.kind == kind).collect();
+            assert_eq!(of_kind[0].id, kind.default_model());
+            assert!(of_kind.windows(2).all(|w| w[0].total_bytes() < w[1].total_bytes()));
+        }
+        assert!(MODELS.iter().flat_map(|m| m.files()).all(|f| f.sha256.len() == 64));
     }
+
+    #[test]
+    fn kokoro_is_the_network_then_the_dictionaries_then_a_voice() {
+        let kokoro = find_model(Some(DEFAULT_VOICE_MODEL)).unwrap();
+        let files: Vec<_> = kokoro.files().iter().map(|f| f.file).collect();
+        assert_eq!(files, ["kokoro-q8f16.onnx", "kokoro-us_gold.json", "kokoro-us_silver.json", "kokoro-voices-af_heart.bin"]);
+    }
+
+
 }
