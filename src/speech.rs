@@ -56,8 +56,16 @@ pub const BUNDLE_SUBDIR: &str = "speech";
 /// Where a downloaded model is kept, under the workspace directory.
 pub const CACHE_SUBDIR: &str = "models/speech";
 
-/// How long the program is kept after it was last used.
-const KEEP_ALIVE: Duration = Duration::from_secs(300);
+/// How long a program is kept after it was last used: `None` until
+/// shutdown, zero to stop it as soon as a request completes
+/// (`SLP_SPEECH_KEEP_ALIVE`).
+fn keep_alive() -> Option<Duration> {
+    let secs = AppSettings::new().speech_keep_alive;
+    (secs >= 0).then(|| Duration::from_secs(secs as u64))
+}
+
+/// How often the idle programs are looked for, at most.
+const REAP_EVERY: Duration = Duration::from_secs(30);
 
 /// The longest recording one request may carry, in seconds.
 pub const MAX_SECONDS: usize = 120;
@@ -811,20 +819,20 @@ fn ask_to_speak(engine: &mut Engine, text: &str, style: &Path, speed: f32) -> Re
         .collect())
 }
 
-/// Let go of either program once it has sat unused for [`KEEP_ALIVE`].
+/// Let go of either program once it has sat unused for [`keep_alive`].
 fn reap_when_idle() {
     REAPER.call_once(|| {
         let _ = std::thread::Builder::new()
             .name("slp-speech-idle".into())
             .spawn(|| {
                 loop {
-                    std::thread::sleep(Duration::from_secs(30));
+                    let limit = keep_alive();
+                    let wait = limit.map_or(REAP_EVERY, |l| l.clamp(Duration::from_secs(1), REAP_EVERY));
+                    std::thread::sleep(wait);
+                    let Some(limit) = keep_alive() else { continue };
                     for slot in [&ENGINE, &VOICE_ENGINE] {
                         let mut engine = slot.lock();
-                        if engine
-                            .as_ref()
-                            .is_some_and(|e| e.used.elapsed() >= KEEP_ALIVE)
-                        {
+                        if engine.as_ref().is_some_and(|e| e.used.elapsed() >= limit) {
                             tracing::info!(target: LOG_TARGET, "[speech] idle: stopping slp-speech");
                             *engine = None;
                         }
@@ -856,7 +864,12 @@ fn with_engine<T>(
         }
         let engine = slot.as_mut().expect("engine was just started");
         match f(engine, &files) {
-            Ok(value) => return Ok(value),
+            Ok(value) => {
+                if keep_alive().is_some_and(|l| l.is_zero()) {
+                    *slot = None;
+                }
+                return Ok(value);
+            }
             Err(e) => {
                 tracing::warn!(target: LOG_TARGET, "[speech] {e}");
                 *slot = None;
