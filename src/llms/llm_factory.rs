@@ -330,6 +330,9 @@ impl LlmFactory {
         (&["nanollava"], "NanoLlavaChatHandler"),
         (&["moondream"], "MoondreamChatHandler"),
         (&["llava"], "Llava16ChatHandler"),
+        // Inkling 2 (`inkling2`, `inkling2_loop`): image tokens are placed by
+        // the model's own chat template, so the template-driven MTMD handler.
+        (&["inkling"], "MTMDChatHandler"),
     ];
 
     /// Stderr tail of the last failed probe.

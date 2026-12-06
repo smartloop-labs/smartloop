@@ -545,7 +545,13 @@ impl Llama {
 
         let model = NativeModel::load_from_file(backend, &params.model_path, &model_params)
             .map_err(|e| anyhow::anyhow!("Failed to load model from file: {} ({e})", params.model_path))?;
-        let model = Box::new(model);
+        let mut model = Box::new(model);
+        let mut lora = match &params.lora_path {
+            Some(lora_path) => Some(model.lora_adapter_init(lora_path).map_err(|e| {
+                anyhow::anyhow!("Failed to initialize LoRA adapter from lora path: {lora_path} ({e})")
+            })?),
+            None => None,
+        };
         // SAFETY: the model is boxed (stable address) and owned by the
         // returned `Llama`, whose field order drops the context first.
         let model_ref: &'static NativeModel = unsafe { &*(model.as_ref() as *const NativeModel) };
@@ -564,21 +570,14 @@ impl Llama {
             .with_n_threads_batch(n_threads_batch as i32)
             .with_flash_attention_policy(if params.flash_attn { 1 } else { 0 });
 
-        let ctx = model_ref
+        let mut ctx = model_ref
             .new_context(backend, ctx_params)
             .map_err(|e| anyhow::anyhow!("Failed to create llama_context ({e})"))?;
 
-        let lora = match &params.lora_path {
-            Some(lora_path) => {
-                let mut adapter = model_ref.lora_adapter_init(lora_path).map_err(|e| {
-                    anyhow::anyhow!("Failed to initialize LoRA adapter from lora path: {lora_path} ({e})")
-                })?;
-                ctx.lora_adapter_set(&mut adapter, 1.0)
-                    .map_err(|e| anyhow::anyhow!("Failed to set LoRA adapter from lora path: {lora_path} ({e})"))?;
-                Some(adapter)
-            }
-            None => None,
-        };
+        if let (Some(adapter), Some(lora_path)) = (lora.as_mut(), params.lora_path.as_ref()) {
+            ctx.lora_adapter_set(adapter, 1.0)
+                .map_err(|e| anyhow::anyhow!("Failed to set LoRA adapter from lora path: {lora_path} ({e})"))?;
+        }
 
         let n_ctx = ctx.n_ctx() as usize;
         let metadata = read_model_metadata(&model);
@@ -871,7 +870,7 @@ impl Llama {
     /// evaluate the text and media chunks, then generate from the result.
     fn create_chat_completion_from_mtmd(
         &self,
-        mtmd: &MtmdContext,
+        mtmd: &mut MtmdContext,
         chunks: &MtmdInputChunks,
         request: &ChatCompletionRequest,
     ) -> anyhow::Result<ChatCompletionOutput<'_>> {
@@ -886,7 +885,7 @@ impl Llama {
         }
 
         let n_past = chunks
-            .eval_chunks(mtmd, &engine.ctx, 0, 0, self.n_batch as i32, true)
+            .eval_chunks(mtmd, &mut engine.ctx, 0, 0, self.n_batch as i32, true)
             .map_err(|e| anyhow::anyhow!("Failed to evaluate chunk: {e}"))?;
         let n_past = usize::try_from(n_past).unwrap_or(0);
 
@@ -2104,7 +2103,7 @@ impl VisionChatHandler {
         &self,
         guard: &'g mut MutexGuard<'_, Option<MtmdContext>>,
         llama: &Llama,
-    ) -> anyhow::Result<&'g MtmdContext> {
+    ) -> anyhow::Result<&'g mut MtmdContext> {
         if guard.is_none() {
             let use_gpu = self.use_gpu && !CLIP_FORCED_TO_CPU.load(Ordering::SeqCst);
             let params = MtmdContextParams {
@@ -2121,7 +2120,7 @@ impl VisionChatHandler {
             }
             **guard = Some(ctx);
         }
-        Ok(guard.as_ref().expect("initialized above"))
+        Ok(guard.as_mut().expect("initialized above"))
     }
 
     fn call<'a>(&self, req: ChatHandlerRequest<'a>) -> anyhow::Result<ChatCompletionOutput<'a>> {
