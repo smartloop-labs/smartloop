@@ -11,10 +11,17 @@ line for the same version so retags re-publish cleanly.
     python3 packaging/crate_index.py target/package/smartloop-1.2.8.crate registry/
 
 writes registry/sm/ar/smartloop and prints that path relative to registry/.
+
+Another crate (e.g. the llama.cpp bindings, packaging/llama-cpp/package.sh)
+is indexed from the `cargo metadata` it was packaged with:
+
+    python3 packaging/crate_index.py llama-cpp-2-0.1.162-x.crate registry/ \
+        --metadata llama-cpp-2-0.1.162-x.json
 """
 
 import hashlib
 import json
+import os
 import subprocess
 import sys
 from pathlib import Path
@@ -30,8 +37,15 @@ def index_path(name: str) -> str:
     return f"{name[:2]}/{name[2:4]}/{name}"
 
 
-def dependency(dep: dict) -> dict:
+# This registry, as Cargo names it in a dependency's source.
+SELF = os.environ.get("CARGO_REGISTRIES_SMARTLOOP_INDEX", "sparse+https://dl.smartloop.ai/crates/")
+
+
+def dependency(dep: dict, path_is_self: bool = False) -> dict:
     source = dep.get("source") or ""
+    if not source and dep.get("path") and path_is_self:
+        # A sibling crate published to this registry alongside this one.
+        source = "registry+" + SELF
     if not source.startswith("registry+"):
         sys.exit(f"{dep['name']}: only registry dependencies can be published ({source or 'path'})")
     entry = {
@@ -42,28 +56,43 @@ def dependency(dep: dict) -> dict:
         "default_features": dep["uses_default_features"],
         "target": dep["target"],
         "kind": dep["kind"] or "normal",
-        # Omitted means "this registry"; every dependency lives on crates.io.
-        "registry": source.removeprefix("registry+"),
     }
+    # Omitted means "this registry".
+    if source.removeprefix("registry+") != SELF:
+        entry["registry"] = source.removeprefix("registry+")
     if dep["rename"]:
         entry["package"] = dep["name"]
     return entry
 
 
-def main() -> None:
-    if len(sys.argv) != 3:
-        sys.exit(__doc__)
-    crate, root = Path(sys.argv[1]), Path(sys.argv[2])
+def _new_syntax(values: list) -> bool:
+    return any(v.startswith("dep:") or "?/" in v for v in values)
 
-    metadata = json.loads(
-        subprocess.run(
-            ["cargo", "metadata", "--no-deps", "--format-version", "1", "--locked"],
-            check=True,
-            capture_output=True,
-            text=True,
-        ).stdout
-    )
-    pkg = next(p for p in metadata["packages"] if p["name"] == "smartloop")
+
+def main() -> None:
+    args = sys.argv[1:]
+    metadata_file = None
+    if len(args) == 4 and args[2] == "--metadata":
+        metadata_file = Path(args[3])
+        args = args[:2]
+    if len(args) != 2:
+        sys.exit(__doc__)
+    crate, root = Path(args[0]), Path(args[1])
+
+    if metadata_file:
+        metadata = json.loads(metadata_file.read_text())
+        name = crate.name.removesuffix(".crate")
+        pkg = next(p for p in metadata["packages"] if f"{p['name']}-{p['version']}" == name)
+    else:
+        metadata = json.loads(
+            subprocess.run(
+                ["cargo", "metadata", "--no-deps", "--format-version", "1", "--locked"],
+                check=True,
+                capture_output=True,
+                text=True,
+            ).stdout
+        )
+        pkg = next(p for p in metadata["packages"] if p["name"] == "smartloop")
 
     if crate.name != f"{pkg['name']}-{pkg['version']}.crate":
         sys.exit(f"{crate.name} doesn't match {pkg['name']} {pkg['version']}")
@@ -71,13 +100,20 @@ def main() -> None:
     entry = {
         "name": pkg["name"],
         "vers": pkg["version"],
-        "deps": [dependency(d) for d in pkg["dependencies"]],
+        "deps": [dependency(d, path_is_self=metadata_file is not None) for d in pkg["dependencies"]],
         "cksum": hashlib.sha256(crate.read_bytes()).hexdigest(),
-        "features": pkg["features"],
+        "features": {k: v for k, v in pkg["features"].items() if not _new_syntax(v)},
         "yanked": False,
         "links": pkg["links"],
         "rust_version": pkg["rust_version"],
     }
+
+    # Features using `dep:` / `?/` go in features2 with schema v2, so older
+    # Cargo versions skip this entry instead of misreading it.
+    features2 = {k: v for k, v in pkg["features"].items() if _new_syntax(v)}
+    if features2:
+        entry["features2"] = features2
+        entry["v"] = 2
 
     index = root / index_path(pkg["name"])
     lines = []

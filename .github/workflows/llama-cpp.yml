@@ -1,0 +1,105 @@
+name: llama.cpp bindings
+
+# Packages the llama.cpp Rust bindings (llama-cpp-sys-2 + llama-cpp-2) from a
+# pinned commit and publishes them to smartloop's crate registry on R2
+# (dl.smartloop.ai/crates/), for when smartloop needs a llama.cpp newer than
+# any llama-cpp-2 release on crates.io. See packaging/llama-cpp/package.sh.
+#
+# Pushing a tag `llama-cpp-<anything>` packages and publishes the defaults in
+# packaging/llama-cpp/package.sh, from whatever commit the tag is on (no need
+# to merge first). From the Actions tab, leave "publish" off to only package
+# and verify, or override the source.
+
+on:
+  push:
+    tags: ['llama-cpp-*']
+  workflow_dispatch:
+    inputs:
+      bindings_repo:
+        description: 'Git repo of the bindings (empty: package.sh default)'
+        default: ''
+      bindings_rev:
+        description: 'Full commit to package (empty: package.sh default)'
+        default: ''
+      suffix:
+        description: 'Pre-release suffix of the version, <base>-<suffix> (empty: package.sh default)'
+        default: ''
+      publish:
+        description: 'Publish to the registry'
+        type: boolean
+        default: false
+
+env:
+  R2_BUCKET: smartloop-releases
+  CARGO_REGISTRIES_SMARTLOOP_INDEX: sparse+https://dl.smartloop.ai/crates/
+
+jobs:
+  package:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      # cmake builds llama.cpp; libclang drives bindgen for the -sys crate.
+      - name: Install build tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y cmake clang libclang-dev
+
+      # `cargo package` verifies each crate by building it from the packaged
+      # files, so a llama.cpp source missing from the crate fails here.
+      - name: Package and verify
+        env:
+          BINDINGS_REPO: ${{ inputs.bindings_repo }}
+          BINDINGS_REV: ${{ inputs.bindings_rev }}
+          SUFFIX: ${{ inputs.suffix }}
+        run: |
+          export CMAKE_BUILD_PARALLEL_LEVEL=$(nproc)
+          packaging/llama-cpp/package.sh crates
+          ls -lh crates
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: llama-cpp-crates
+          path: crates/
+
+      # Same layout as the smartloop crate (build.yml): each archive goes up
+      # before the index line that points at it, and the -sys crate before
+      # llama-cpp-2, which depends on it. Published versions are immutable:
+      # change the suffix to publish another build.
+      - name: Publish to the registry on R2
+        if: ${{ github.event_name == 'push' || inputs.publish }}
+        env:
+          AWS_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+          AWS_ENDPOINT_URL: ${{ secrets.R2_ENDPOINT }}
+          AWS_DEFAULT_REGION: auto
+          AWS_REQUEST_CHECKSUM_CALCULATION: when_required
+          AWS_RESPONSE_CHECKSUM_VALIDATION: when_required
+        run: |
+          for s in AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY AWS_ENDPOINT_URL; do
+            [ -n "${!s}" ] || { echo "::error::R2 secret for $s is not set"; exit 1; }
+          done
+          VERSION=$(cat crates/version)
+          REGISTRY="s3://$R2_BUCKET/crates"
+          for crate in llama-cpp-sys-2 llama-cpp-2; do
+            FILE="crates/$crate-$VERSION.crate"
+            DEST="$REGISTRY/dl/$crate/$VERSION/$crate-$VERSION.crate"
+            if aws s3 ls "$DEST"; then
+              echo "::error::$crate $VERSION is already published; pick a new suffix"
+              exit 1
+            fi
+            INDEX=$(python3 -c "import sys; sys.path.insert(0, 'packaging'); import crate_index; print(crate_index.index_path('$crate'))")
+            mkdir -p "registry/$(dirname "$INDEX")"
+            if aws s3 ls "$REGISTRY/$INDEX"; then
+              aws s3 cp "$REGISTRY/$INDEX" "registry/$INDEX" --no-progress
+            fi
+            [ "$(python3 packaging/crate_index.py "$FILE" registry --metadata "crates/$crate-$VERSION.json")" = "$INDEX" ]
+            aws s3 cp "$FILE" "$DEST" --cache-control "public, max-age=31536000, immutable" --no-progress
+            aws s3 cp "registry/$INDEX" "$REGISTRY/$INDEX" --cache-control "no-cache" --no-progress
+            echo "Published $crate $VERSION"
+          done
+          echo "Use it with:"
+          echo "  llama-cpp-2 = { version = \"=$VERSION\", registry = \"smartloop\", features = [\"mtmd\"] }"

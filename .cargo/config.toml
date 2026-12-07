@@ -1,0 +1,4 @@
+# smartloop's crate registry on R2 (see the publish job in build.yml and
+# .github/workflows/llama-cpp.yml).
+[registries.smartloop]
+index = "sparse+https://dl.smartloop.ai/crates/"
