@@ -143,12 +143,19 @@ impl ThinkingFilter {
 
             let open = first_of(&self.buf, OPEN_TAGS);
             let close = first_of(&self.buf, CLOSE_TAGS);
-            // A close tag ahead of any open tag means the chat template
-            // pre-filled the opening marker into the prompt: everything up to
-            // it is reasoning, not answer.
+            // A close tag ahead of any open tag, at the start of a reply,
+            // means the chat template pre-filled the opening marker into the
+            // prompt: everything up to it is reasoning, not answer.  Once a
+            // reasoning block has been seen or answer text released, a close
+            // tag on its own is stray (Inkling 2 closes at every message
+            // start) and only the tag goes.
             if let Some((close_at, close_tag)) = close {
                 if open.is_none_or(|(open_at, _)| close_at < open_at) {
-                    self.thought.push(self.buf[..close_at].to_string());
+                    if self.saw_thinking || self.emitted {
+                        out.push_str(&self.buf[..close_at]);
+                    } else {
+                        self.thought.push(self.buf[..close_at].to_string());
+                    }
                     self.buf = self.buf[close_at + close_tag.len()..].to_string();
                     self.saw_thinking = true;
                     continue;

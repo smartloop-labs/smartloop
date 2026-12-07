@@ -20,9 +20,11 @@
 //! structured `tool_calls` reply into.  [`parse_tool_calls`] also reads the
 //! XML-style `<function=…><parameter=…>` calls Qwen3.5 and Qwen3-Coder emit,
 //! Gemma 4's `<|tool_call>call:name{key:<|"|>value<|"|>}<tool_call|>` and
-//! Mistral's `[TOOL_CALLS]name[ARGS]{json}`.
+//! Mistral's `[TOOL_CALLS]name[ARGS]{json}` and Inkling 2's
+//! `name<|content_invoke_tool_json|>{"name": …, "args": {…}}`.
 //! Each model family's markup has its own [`ToolCallParser`]:
-//! [`QwenParser`], [`GemmaParser`], [`MiniMaxParser`] and [`MistralParser`].  Whichever wrote
+//! [`QwenParser`], [`GemmaParser`], [`MiniMaxParser`], [`MistralParser`] and
+//! [`InklingParser`].  Whichever wrote
 //! it, a reply's calls leave the server in one shape (OpenAI `tool_calls`),
 //! so a client reads one format.
 
@@ -36,11 +38,13 @@ const MESSAGES_OPEN: &str = "<slp_messages>";
 const MESSAGES_CLOSE: &str = "</slp_messages>";
 
 mod gemma;
+mod inkling;
 mod minimax;
 mod mistral;
 mod qwen;
 
 pub use gemma::GemmaParser;
+pub use inkling::InklingParser;
 pub use minimax::MiniMaxParser;
 pub use mistral::MistralParser;
 pub use qwen::QwenParser;
@@ -63,9 +67,11 @@ pub trait ToolCallParser: Sync {
 
 /// The parsers, in the order tried.  Gemma's goes before Qwen's, whose bare
 /// JSON reading would take a Gemma call's braces for an object; MiniMax's
-/// before Qwen's for the same reason, and Mistral's too: its arguments are a
-/// bare object, which Qwen's would read as a call when it has a `name` key.
-pub static PARSERS: [&dyn ToolCallParser; 4] = [&GemmaParser, &MiniMaxParser, &MistralParser, &QwenParser];
+/// before Qwen's for the same reason, and Mistral's and Inkling's too: their
+/// arguments are a bare object, which Qwen's would read as a call when it has
+/// a `name` key (Inkling's does, with its arguments under `args`).
+pub static PARSERS: [&dyn ToolCallParser; 5] =
+    [&GemmaParser, &MiniMaxParser, &MistralParser, &InklingParser, &QwenParser];
 
 /// One call a model asked for.
 #[derive(Debug, Clone, PartialEq, Default)]
@@ -227,6 +233,29 @@ mod tests {
     use super::*;
 
     #[test]
+    fn inkling_calls_parse() {
+        // As Inkling writes them once `<|message_model|>` (`</think>`) is gone.
+        let reply = "Let me look.web_search<|content_invoke_tool_json|>{\"name\":\"web_search\",\"args\":{\"query\":\"US tech news\"}}\
+                     fetch_url<|content_invoke_tool_json|>{\"name\":\"fetch_url\",\"args\":{\"url\":\"https://a.b/c\"}}";
+        let calls = parse_tool_calls(reply);
+        assert_eq!(calls.len(), 2);
+        assert_eq!(calls[0].name, "web_search");
+        assert_eq!(Value::Object(calls[0].arguments.clone()), json!({"query": "US tech news"}));
+        assert_eq!(calls[1].name, "fetch_url");
+        assert_eq!(Value::Object(calls[1].arguments.clone()), json!({"url": "https://a.b/c"}));
+        assert_eq!(strip_tool_calls(reply), "Let me look.");
+        assert!(control_tokens().any(|t| t == "<|content_invoke_tool_json|>"));
+    }
+
+    #[test]
+    fn inkling_call_name_falls_back_to_the_prefix() {
+        let calls = parse_tool_calls("web_search<|content_invoke_tool_json|>{\"args\":{\"query\":\"x\"}}");
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].name, "web_search");
+        assert_eq!(Value::Object(calls[0].arguments.clone()), json!({"query": "x"}));
+    }
+
+    #[test]
     fn mistral_calls_parse() {
         let reply = "Let me check.[TOOL_CALLS]search_documents[ARGS]{\"query\": \"refund policy\", \"limit\": 3}";
         let calls = parse_tool_calls(reply);
@@ -272,8 +301,11 @@ mod tests {
     }
 
     #[test]
-    fn only_mistral_markers_are_control_tokens_to_keep() {
-        assert_eq!(control_tokens().collect::<Vec<_>>(), ["[TOOL_CALLS]", "[ARGS]", "[CALL_ID]"]);
+    fn only_mistral_and_inkling_markers_are_control_tokens_to_keep() {
+        assert_eq!(
+            control_tokens().collect::<Vec<_>>(),
+            ["[TOOL_CALLS]", "[ARGS]", "[CALL_ID]", "<|content_invoke_tool_json|>"]
+        );
     }
 
     #[test]
