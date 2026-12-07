@@ -729,10 +729,14 @@ impl Llama {
     /// `Llama.detokenize(tokens, special=special)`: pieces concatenated, with
     /// the leading space after a BOS token removed.  A kept control token
     /// (see [`Self::tool_call_control_tokens`]) is written either way.
+    /// Ids outside the vocabulary are skipped: `-1` is what `token_bos()`
+    /// returns for a model without a BOS token (Inkling 2), and llama.cpp
+    /// throws a C++ exception, which aborts the process, on such an id.
     pub fn detokenize_ext(&self, tokens: &[LlamaToken], special: bool) -> Vec<u8> {
         let vocab = self.model.vocab();
+        let n_vocab = self.n_vocab();
         let mut output = Vec::new();
-        for &token in tokens {
+        for &token in tokens.iter().filter(|&&t| (0..n_vocab).contains(&t)) {
             let special = special || self.kept_control.contains(&token);
             output.extend(vocab.token_to_piece(NativeToken(token), special, None));
         }
