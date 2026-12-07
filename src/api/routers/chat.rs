@@ -48,7 +48,7 @@ use crate::config::app_settings::AppSettings;
 use crate::constants::{display_model_name, resolve_current_date, OPENING_TOKENS, SYSTEM_PROMPT};
 use crate::db::embeddings;
 use crate::llms::base_llm::CancelEvent;
-use crate::llms::tool_calls::{call_markers, parse_tool_calls, strip_tool_calls, with_tools_and_messages};
+use crate::llms::tool_calls::{call_lead, call_markers, call_start, parse_tool_calls, strip_tool_calls, with_tools_and_messages};
 use crate::model_host::client::{ModelClient, ModelHostError, TextStream};
 use crate::tasks::IndexerTask;
 use crate::types::ANSWER_TIER;
@@ -1150,16 +1150,17 @@ pub fn split_tool_rounds(mut request: ChatCompletionRequest) -> (ChatCompletionR
 }
 
 /// How much of a streaming client-tools `reply` can be shown: all of it, up
-/// to any tool-call markup (`<tool_call>`, `<function=`), and short of a tail
-/// that may be the start of one.
+/// to any tool-call markup (`<tool_call>`, `<function=`, Inkling's name and
+/// marker), and short of a tail that may be the start of one.
 pub fn streamable_end(reply: &str) -> usize {
-    if let Some(at) = call_markers().filter_map(|m| reply.find(m)).min() {
+    if let Some(at) = call_start(reply) {
         return at;
     }
-    match reply.rfind('<') {
+    let end = match reply.rfind('<') {
         Some(at) if call_markers().any(|m| m.starts_with(&reply[at..])) => at,
         _ => reply.len(),
-    }
+    };
+    end - call_lead(&reply[..end])
 }
 
 /// What to say of a reply that has gone quiet because the model is writing a

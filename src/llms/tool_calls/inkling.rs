@@ -43,6 +43,28 @@ impl ToolCallParser for InklingParser {
     fn control_tokens(&self) -> &'static [&'static str] {
         &[MARK]
     }
+
+    /// The call starts at the name in front of its marker.
+    fn call_start(&self, text: &str, marker_at: usize) -> usize {
+        name_start(text, marker_at)
+    }
+
+    /// The name comes before the marker, so a stream can't tell it from a
+    /// word of the answer until the marker comes or the word ends: the word
+    /// being written waits.
+    fn lead_len(&self, text: &str) -> usize {
+        text.len() - name_start(text, text.len())
+    }
+}
+
+/// Where the function name written in front of `at` starts.
+fn name_start(text: &str, at: usize) -> usize {
+    text[..at]
+        .char_indices()
+        .rev()
+        .take_while(|(_, ch)| ch.is_ascii_alphanumeric() || matches!(ch, '_' | '-'))
+        .last()
+        .map_or(at, |(i, _)| i)
 }
 
 struct Found {
@@ -57,12 +79,7 @@ fn calls(text: &str) -> Vec<Found> {
     let mut search = 0;
     while let Some(at) = text[search..].find(MARK).map(|i| search + i) {
         // The function name the model wrote in front of the marker.
-        let name_start = text[..at]
-            .char_indices()
-            .rev()
-            .take_while(|(_, ch)| ch.is_ascii_alphanumeric() || matches!(ch, '_' | '-'))
-            .last()
-            .map_or(at, |(i, _)| i);
+        let name_start = name_start(text, at);
         let prefix = text[name_start..at].trim();
         let after = at + MARK.len();
         let json_start = after + (text[after..].len() - text[after..].trim_start().len());

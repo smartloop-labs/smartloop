@@ -214,8 +214,14 @@ fn test_markup_and_a_tail_that_may_start_it_are_held_back() {
     assert_eq!(streamable_end("Let me look."), 12);
     assert_eq!(streamable_end("Let me look.\n<tool_call>{"), 13);
     assert_eq!(streamable_end("Let me look.\n<too"), 13, "may be the start of <tool_call>");
-    assert_eq!(streamable_end("a < b"), 5, "a plain < is shown");
+    assert_eq!(streamable_end("a < b."), 6, "a plain < is shown");
     assert_eq!(streamable_end("x<function=bash>"), 1);
+    // Inkling writes the tool's name before its marker: the word being
+    // written waits until it ends, and a call hides from its name.
+    assert_eq!(streamable_end("Let me look it up"), 15, "the last word may be a tool's name");
+    assert_eq!(streamable_end("Searching.web_search<|content_invoke_tool_json|>{\"name\""), 10);
+    assert_eq!(streamable_end("web_search<|content_inv"), 0);
+    assert_eq!(streamable_end("web_search"), 0);
 }
 
 #[test]
