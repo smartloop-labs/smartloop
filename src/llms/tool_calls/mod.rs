@@ -63,6 +63,17 @@ pub trait ToolCallParser: Sync {
     fn control_tokens(&self) -> &'static [&'static str] {
         &[]
     }
+    /// Where the call a marker at `marker_at` opens starts: a format may
+    /// write part of the call in front of its marker (Inkling, the tool's
+    /// name).
+    fn call_start(&self, _text: &str, marker_at: usize) -> usize {
+        marker_at
+    }
+    /// How many bytes at the end of `text` may be that part of a call to one
+    /// of `names`, still waiting for its marker: none for most formats.
+    fn lead_len(&self, _text: &str, _names: &[String]) -> usize {
+        0
+    }
 }
 
 /// The parsers, in the order tried.  Gemma's goes before Qwen's, whose bare
@@ -220,6 +231,21 @@ pub fn parse_tool_calls(text: &str) -> Vec<NativeToolCall> {
 /// back until it knows whether a call follows.
 pub fn call_markers() -> impl Iterator<Item = &'static str> {
     PARSERS.iter().flat_map(|parser| parser.markers().iter().copied())
+}
+
+/// Where the first call in `text` starts, in any model's markup, including
+/// what its format writes in front of the marker; `None` without one.
+pub fn call_start(text: &str) -> Option<usize> {
+    PARSERS
+        .iter()
+        .flat_map(|parser| parser.markers().iter().filter_map(move |m| Some(parser.call_start(text, text.find(m)?))))
+        .min()
+}
+
+/// How much of the end of `text` a stream holds back because it may be the
+/// part of a call to one of `names` written in front of its marker.
+pub fn call_lead(text: &str, names: &[String]) -> usize {
+    PARSERS.iter().map(|parser| parser.lead_len(text, names)).max().unwrap_or(0)
 }
 
 /// The call markers a generator must keep in its text although they are

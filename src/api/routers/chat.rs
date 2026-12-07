@@ -48,7 +48,7 @@ use crate::config::app_settings::AppSettings;
 use crate::constants::{display_model_name, resolve_current_date, OPENING_TOKENS, SYSTEM_PROMPT};
 use crate::db::embeddings;
 use crate::llms::base_llm::CancelEvent;
-use crate::llms::tool_calls::{call_markers, parse_tool_calls, strip_tool_calls, with_tools_and_messages};
+use crate::llms::tool_calls::{call_lead, call_markers, call_start, parse_tool_calls, strip_tool_calls, with_tools_and_messages};
 use crate::model_host::client::{ModelClient, ModelHostError, TextStream};
 use crate::tasks::IndexerTask;
 use crate::types::ANSWER_TIER;
@@ -1150,16 +1150,18 @@ pub fn split_tool_rounds(mut request: ChatCompletionRequest) -> (ChatCompletionR
 }
 
 /// How much of a streaming client-tools `reply` can be shown: all of it, up
-/// to any tool-call markup (`<tool_call>`, `<function=`), and short of a tail
-/// that may be the start of one.
-pub fn streamable_end(reply: &str) -> usize {
-    if let Some(at) = call_markers().filter_map(|m| reply.find(m)).min() {
+/// to any tool-call markup (`<tool_call>`, `<function=`, Inkling's name and
+/// marker), and short of a tail that may be the start of one, of a call to
+/// one of `names`.
+pub fn streamable_end(reply: &str, names: &[String]) -> usize {
+    if let Some(at) = call_start(reply) {
         return at;
     }
-    match reply.rfind('<') {
+    let end = match reply.rfind('<') {
         Some(at) if call_markers().any(|m| m.starts_with(&reply[at..])) => at,
         _ => reply.len(),
-    }
+    };
+    end - call_lead(&reply[..end], names)
 }
 
 /// What to say of a reply that has gone quiet because the model is writing a
@@ -3942,7 +3944,7 @@ fn stream_chunks_inner(
                                     reply.push_str(&mended);
                                 }
                                 // Up to any tool-call markup, which never shows.
-                                let mut safe = streamable_end(&reply);
+                                let mut safe = streamable_end(&reply, &offered_names);
                                 // And up to a picture written into the
                                 // answer rather than drawn with the tool,
                                 // which is shown as the image once whole.
@@ -3987,7 +3989,7 @@ fn stream_chunks_inner(
                     // A picture the model wrote into its answer is drawn: the
                     // text before any call, which is all that is shown.
                     if draws && reply[shown..].to_ascii_lowercase().contains("<svg") {
-                        let text_end = streamable_end(&reply);
+                        let text_end = streamable_end(&reply, &offered_names);
                         if text_end > shown {
                             let draw_svc = svc.clone();
                             let written = reply[shown..text_end].to_string();
@@ -4304,6 +4306,8 @@ fn stream_chunks_inner(
         // A model not offered tools may still write a call in its own markup.
         // That never shows: it is held back as it streams and, when the client
         // runs tools, sent as `tool_calls` like any other turn's.
+        // The client's tools, whose names a call may open with (Inkling).
+        let stream_names: Vec<String> = client_tools.iter().flatten().map(|t| web_tools::tool_name(t).to_string()).collect();
         let mut streamed = String::new();
         let mut shown = 0usize;
         loop {
@@ -4383,7 +4387,7 @@ fn stream_chunks_inner(
                         start_source_prep(&mut prepared_sources, &citations, &svc);
                     }
                     streamed.push_str(&text);
-                    let safe = streamable_end(&streamed);
+                    let safe = streamable_end(&streamed, &stream_names);
                     if safe > shown {
                         yield chunk_frame(&stream_model, content_delta(streamed[shown..safe].to_string()), None);
                         shown = safe;
