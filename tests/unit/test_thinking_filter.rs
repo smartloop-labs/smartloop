@@ -36,6 +36,22 @@ fn test_pre_filled_open_tag_leaves_only_a_close_tag() {
     assert_eq!(strip_thinking("weigh it up</think>The answer is 4."), "The answer is 4.");
 }
 
+/// Inkling 2's reply as `Llama::detokenize_ext` writes it: control tokens are
+/// empty except `<|content_thinking|>` (`<think>`) and `<|content_text|>`
+/// (`</think>`), one token per stream chunk.
+#[test]
+fn test_inkling_reasoning_is_split_from_the_answer() {
+    let chunks = ["", "<think>", "The user asks", " for the capital.", "", "", "</think>", "Paris", ""];
+    assert_eq!(stream(&chunks), "Paris");
+    assert_eq!(strip_thinking(&chunks.concat()), "Paris");
+}
+
+#[test]
+fn test_inkling_answer_without_reasoning_is_kept() {
+    // Thinking effort 0: only a text segment, so only the close tag.
+    assert_eq!(stream(&["", "</think>", "Paris", ""]), "Paris");
+}
+
 #[test]
 fn test_json_reply_survives_reasoning() {
     let out = strip_thinking("<think>which tool?</think>{\"tool\": \"search\"}");
