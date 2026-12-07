@@ -46,7 +46,9 @@ def dependency(dep: dict, path_is_self: bool = False) -> dict:
     if not source and dep.get("path") and path_is_self:
         # A sibling crate published to this registry alongside this one.
         source = "registry+" + SELF
-    if not source.startswith("registry+"):
+    # cargo metadata names a git index `registry+<url>` and a sparse one
+    # `sparse+<url>` (e.g. llama-cpp-2 from this registry itself).
+    if not source.startswith(("registry+", "sparse+")):
         sys.exit(f"{dep['name']}: only registry dependencies can be published ({source or 'path'})")
     entry = {
         "name": dep["rename"] or dep["name"],
@@ -57,9 +59,11 @@ def dependency(dep: dict, path_is_self: bool = False) -> dict:
         "target": dep["target"],
         "kind": dep["kind"] or "normal",
     }
-    # Omitted means "this registry".
-    if source.removeprefix("registry+") != SELF:
-        entry["registry"] = source.removeprefix("registry+")
+    # Omitted means "this registry". The index names another registry by its
+    # index URL: plain for a git index, with the `sparse+` prefix for a sparse one.
+    registry = source.removeprefix("registry+")
+    if registry != SELF:
+        entry["registry"] = registry
     if dep["rename"]:
         entry["package"] = dep["name"]
     return entry
