@@ -736,12 +736,18 @@ impl Llama {
     /// `<|message_model|><|content_thinking|>…<|end_message|>` then
     /// `<|message_model|><|content_text|>…<|end_message|>`; control tokens are
     /// written as nothing, so the reasoning ran into the answer.  Writing
-    /// `<|content_thinking|>` as `<think>` and `<|content_text|>` as `</think>`
-    /// splits them (a reply with no reasoning is a bare close tag, which the
-    /// filter drops).  Both markers must be single tokens of this vocabulary;
-    /// any other model gets none.
+    /// `<|content_thinking|>` as `<think>`, and `<|content_text|>` and
+    /// `<|message_model|>` (which opens every message, a tool call included)
+    /// as `</think>`, splits them: the reasoning ends where the next message
+    /// starts.  A reply with no reasoning opens with a bare close tag, and
+    /// later ones are stray; the filter drops both.  Every marker must be a
+    /// single token of this vocabulary; any other model gets none.
     fn reasoning_marker_tokens(&self) -> Vec<(LlamaToken, &'static str)> {
-        const MARKERS: [(&str, &str); 2] = [("<|content_thinking|>", "<think>"), ("<|content_text|>", "</think>")];
+        const MARKERS: [(&str, &str); 3] = [
+            ("<|content_thinking|>", "<think>"),
+            ("<|content_text|>", "</think>"),
+            ("<|message_model|>", "</think>"),
+        ];
         let found: Vec<(LlamaToken, &'static str)> = MARKERS
             .iter()
             .filter_map(|&(marker, tag)| match self.tokenize_ext(marker.as_bytes(), false, true)[..] {

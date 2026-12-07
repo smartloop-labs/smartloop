@@ -46,6 +46,24 @@ fn test_inkling_reasoning_is_split_from_the_answer() {
     assert_eq!(strip_thinking(&chunks.concat()), "Paris");
 }
 
+/// A tool call after the reasoning: no `<|content_text|>`, but the call's
+/// own `<|message_model|>` (`</think>`) ends the reasoning.
+#[test]
+fn test_inkling_reasoning_before_a_tool_call_is_withheld() {
+    let chunks = ["</think>", "<think>", "Search the web.", "", "</think>", "web_search", "<|content_invoke_tool_json|>", "{}", ""];
+    assert_eq!(stream(&chunks), "web_search<|content_invoke_tool_json|>{}");
+    assert_eq!(strip_thinking(&chunks.concat()), "web_search<|content_invoke_tool_json|>{}");
+}
+
+/// Two messages in one reply (two calls, or a call after text): the second
+/// `</think>` is stray, and what came before it stays.
+#[test]
+fn test_stray_close_after_a_block_keeps_the_text() {
+    let text = "</think><think>plan</think>a{}</think>b{}";
+    assert_eq!(strip_thinking(text), "a{}b{}");
+    assert_eq!(stream(&["</think>", "<think>", "plan", "</think>", "a{}", "</think>", "b{}"]), "a{}b{}");
+}
+
 #[test]
 fn test_inkling_answer_without_reasoning_is_kept() {
     // Thinking effort 0: only a text segment, so only the close tag.
