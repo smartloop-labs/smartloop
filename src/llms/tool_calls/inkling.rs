@@ -49,11 +49,15 @@ impl ToolCallParser for InklingParser {
         name_start(text, marker_at)
     }
 
-    /// The name comes before the marker, so a stream can't tell it from a
-    /// word of the answer until the marker comes or the word ends: the word
-    /// being written waits.
-    fn lead_len(&self, text: &str) -> usize {
-        text.len() - name_start(text, text.len())
+    /// The name comes before the marker, so a stream can't tell it from the
+    /// answer until the marker comes: the end of the word being written
+    /// waits while it may be the start of one of the tools' names.
+    fn lead_len(&self, text: &str, names: &[String]) -> usize {
+        let word = &text[name_start(text, text.len())..];
+        word.char_indices()
+            .map(|(i, _)| &word[i..])
+            .find(|tail| names.iter().any(|name| name.starts_with(tail)))
+            .map_or(0, str::len)
     }
 }
 

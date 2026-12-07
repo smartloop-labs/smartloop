@@ -69,9 +69,9 @@ pub trait ToolCallParser: Sync {
     fn call_start(&self, _text: &str, marker_at: usize) -> usize {
         marker_at
     }
-    /// How many bytes at the end of `text` may be that part of a call, still
-    /// waiting for its marker: none for most formats.
-    fn lead_len(&self, _text: &str) -> usize {
+    /// How many bytes at the end of `text` may be that part of a call to one
+    /// of `names`, still waiting for its marker: none for most formats.
+    fn lead_len(&self, _text: &str, _names: &[String]) -> usize {
         0
     }
 }
@@ -243,9 +243,9 @@ pub fn call_start(text: &str) -> Option<usize> {
 }
 
 /// How much of the end of `text` a stream holds back because it may be the
-/// part of a call written in front of its marker.
-pub fn call_lead(text: &str) -> usize {
-    PARSERS.iter().map(|parser| parser.lead_len(text)).max().unwrap_or(0)
+/// part of a call to one of `names` written in front of its marker.
+pub fn call_lead(text: &str, names: &[String]) -> usize {
+    PARSERS.iter().map(|parser| parser.lead_len(text, names)).max().unwrap_or(0)
 }
 
 /// The call markers a generator must keep in its text although they are

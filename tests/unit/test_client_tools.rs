@@ -211,17 +211,22 @@ async fn test_a_model_without_native_tools_answers_without_them() {
 
 #[test]
 fn test_markup_and_a_tail_that_may_start_it_are_held_back() {
-    assert_eq!(streamable_end("Let me look."), 12);
-    assert_eq!(streamable_end("Let me look.\n<tool_call>{"), 13);
-    assert_eq!(streamable_end("Let me look.\n<too"), 13, "may be the start of <tool_call>");
-    assert_eq!(streamable_end("a < b."), 6, "a plain < is shown");
-    assert_eq!(streamable_end("x<function=bash>"), 1);
-    // Inkling writes the tool's name before its marker: the word being
-    // written waits until it ends, and a call hides from its name.
-    assert_eq!(streamable_end("Let me look it up"), 15, "the last word may be a tool's name");
-    assert_eq!(streamable_end("Searching.web_search<|content_invoke_tool_json|>{\"name\""), 10);
-    assert_eq!(streamable_end("web_search<|content_inv"), 0);
-    assert_eq!(streamable_end("web_search"), 0);
+    let none: &[String] = &[];
+    assert_eq!(streamable_end("Let me look.", none), 12);
+    assert_eq!(streamable_end("Let me look.\n<tool_call>{", none), 13);
+    assert_eq!(streamable_end("Let me look.\n<too", none), 13, "may be the start of <tool_call>");
+    assert_eq!(streamable_end("a < b", none), 5, "a plain < is shown");
+    assert_eq!(streamable_end("x<function=bash>", none), 1);
+    // Inkling writes the tool's name before its marker: a call hides from
+    // its name, and the end of a word waits while it may start one.
+    let names: Vec<String> = ["web_search", "web_fetch"].iter().map(|n| n.to_string()).collect();
+    assert_eq!(streamable_end("Let me look it up", &names), 17, "not the start of a tool's name");
+    assert_eq!(streamable_end("Let me look it up", none), 17);
+    assert_eq!(streamable_end("Searching.web_se", &names), 10);
+    assert_eq!(streamable_end("Searching.web_search<|content_invoke_tool_json|>{\"name\"", &names), 10);
+    assert_eq!(streamable_end("web_search<|content_inv", &names), 0);
+    assert_eq!(streamable_end("web_search", &names), 0);
+    assert_eq!(streamable_end("I'll w", &names), 5, "w may start web_search");
 }
 
 #[test]
