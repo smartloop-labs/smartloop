@@ -525,6 +525,9 @@ pub struct Llama {
     /// Control tokens that are written into generated text all the same: the
     /// markers this model writes its tool calls in.
     kept_control: Vec<LlamaToken>,
+    /// Control tokens written into generated text as the `<think>` tags the
+    /// reasoning filter knows (see [`Self::reasoning_marker_tokens`]).
+    reasoning_markers: Vec<(LlamaToken, &'static str)>,
     model: Box<NativeModel>,
 }
 
@@ -598,9 +601,11 @@ impl Llama {
             n_ctx,
             n_batch,
             kept_control: Vec::new(),
+            reasoning_markers: Vec::new(),
             model,
         };
         llama.kept_control = llama.tool_call_control_tokens();
+        llama.reasoning_markers = llama.reasoning_marker_tokens();
         llama.register_chat_formats();
         Ok(llama)
     }
@@ -726,6 +731,27 @@ impl Llama {
             .collect()
     }
 
+    /// Reasoning delimiters that are control tokens, as the `<think>` tags
+    /// [`crate::llms::thinking`] filters.  Inkling 2 writes its reply as
+    /// `<|message_model|><|content_thinking|>…<|end_message|>` then
+    /// `<|message_model|><|content_text|>…<|end_message|>`; control tokens are
+    /// written as nothing, so the reasoning ran into the answer.  Writing
+    /// `<|content_thinking|>` as `<think>` and `<|content_text|>` as `</think>`
+    /// splits them (a reply with no reasoning is a bare close tag, which the
+    /// filter drops).  Both markers must be single tokens of this vocabulary;
+    /// any other model gets none.
+    fn reasoning_marker_tokens(&self) -> Vec<(LlamaToken, &'static str)> {
+        const MARKERS: [(&str, &str); 2] = [("<|content_thinking|>", "<think>"), ("<|content_text|>", "</think>")];
+        let found: Vec<(LlamaToken, &'static str)> = MARKERS
+            .iter()
+            .filter_map(|&(marker, tag)| match self.tokenize_ext(marker.as_bytes(), false, true)[..] {
+                [token] if self.token_get_text(token) == marker => Some((token, tag)),
+                _ => None,
+            })
+            .collect();
+        if found.len() == MARKERS.len() { found } else { Vec::new() }
+    }
+
     /// `Llama.detokenize(tokens, special=special)`: pieces concatenated, with
     /// the leading space after a BOS token removed.  A kept control token
     /// (see [`Self::tool_call_control_tokens`]) is written either way.
@@ -737,6 +763,12 @@ impl Llama {
         let n_vocab = self.n_vocab();
         let mut output = Vec::new();
         for &token in tokens.iter().filter(|&&t| (0..n_vocab).contains(&t)) {
+            if !special {
+                if let Some((_, tag)) = self.reasoning_markers.iter().find(|(t, _)| *t == token) {
+                    output.extend_from_slice(tag.as_bytes());
+                    continue;
+                }
+            }
             let special = special || self.kept_control.contains(&token);
             output.extend(vocab.token_to_piece(NativeToken(token), special, None));
         }

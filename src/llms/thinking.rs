@@ -16,6 +16,8 @@
 //!
 //! * `<think>…</think>` — Qwen3.5.
 //! * `<|channel>thought…<channel|>` — Gemma 4's thought channel.
+//! * Inkling 2's `<|content_thinking|>` / `<|content_text|>` control tokens,
+//!   which `Llama::detokenize_ext` writes as `<think>` / `</think>`.
 //!
 //! Filtering runs unconditionally — a model that never emits the tags passes
 //! through untouched — so a template that reasons without us asking is handled
