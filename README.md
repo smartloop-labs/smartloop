@@ -7,18 +7,18 @@
     </picture>
   </a>
 </p>
-<p align="center">Orchestration framework for local AI agents. Plan, retrieve, call tools and run models on your device</p>
+<p align="center"><b>Lantern</b>: the orchestration framework for local AI agents. Plan, retrieve, call tools and run models on your device</p>
 <p align="center">
-  <a href="https://github.com/smartloop-labs/smartloop/actions/workflows/build.yml"><img alt="Build" src="https://img.shields.io/github/actions/workflow/status/smartloop-labs/smartloop/build.yml"/></a>
+  <a href="https://github.com/smartloop-labs/smartloop/actions/workflows/build.yml"><img alt="Build" src="https://img.shields.io/github/actions/workflow/status/smartloop-labs/smartloop/build.yml?branch=main&label=build"/></a>
   <a href="https://github.com/smartloop-labs/smartloop/releases"><img alt="Release" src="https://img.shields.io/github/v/release/smartloop-labs/smartloop"/></a>
   <a href="LICENSE"><img alt="License: BUSL-1.1" src="https://img.shields.io/badge/license-BUSL--1.1-blue.svg"/></a>
 </p>
 
-Smartloop is a Rust library and the `slp` agent built from it. It is the orchestration layer behind an agent: it plans each turn, retrieves from your indexed documents, routes between local and hosted models, calls MCP tools and serves the result over an OpenAI-compatible API. The harness on top (the terminal UI, file edits, shell commands) belongs to the client.
+Lantern is a Rust library and the `slp` agent built from it. The crate is still named `smartloop`, and the binary `slp`. It is the orchestration layer behind an agent: it plans each turn, retrieves from your indexed documents, routes between local and hosted models, calls MCP tools and serves the result over an OpenAI-compatible API. The harness on top (the terminal UI, file edits, shell commands) belongs to the client.
 
 [Docent](https://github.com/smartloop-labs/docent), the local-first coding agent for the terminal, is built on it:
 
-<img width="822" alt="Docent, a coding agent built on smartloop: a reply editing two files, each shown as a diff, the status line and the prompt" src="img/docent.png" />
+<img width="822" alt="Docent, a coding agent built on Lantern: a reply editing two files, each shown as a diff, the status line and the prompt" src="img/docent.png" />
 
 ### Using as a Rust crate
 
@@ -140,7 +140,7 @@ irm https://smartloop.ai/uninstall.ps1 | iex
 
 ### Usage
 
-`slp` runs the Smartloop agent on your machine. Start it in the background and check on it with:
+`slp` runs the Lantern agent on your machine. Start it in the background and check on it with:
 
 ```bash
 slp agent start     # start the agent (API on 127.0.0.1:38540)
@@ -179,7 +179,7 @@ Please report vulnerabilities privately, not in public issues. See [SECURITY.md]
 
 ### License
 
-Smartloop is source-available under the [Business Source License 1.1](LICENSE) (`BUSL-1.1`).
+Lantern is source-available under the [Business Source License 1.1](LICENSE) (`BUSL-1.1`).
 
 - You may read, modify, self-host and use it in production, including inside your company.
 - You may not offer it to third parties as a hosted or embedded commercial product that competes with Smartloop's paid offerings.
