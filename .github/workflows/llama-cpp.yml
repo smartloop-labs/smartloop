@@ -21,6 +21,9 @@ on:
       bindings_rev:
         description: 'Full commit to package (empty: package.sh default)'
         default: ''
+      llama_cpp_rev:
+        description: 'Full ggml-org/llama.cpp commit in place of the bindings submodule (empty: package.sh default)'
+        default: ''
       suffix:
         description: 'Pre-release suffix of the version, <base>-<suffix> (empty: package.sh default)'
         default: ''
@@ -55,8 +58,10 @@ jobs:
           BINDINGS_REPO: ${{ inputs.bindings_repo }}
           BINDINGS_REV: ${{ inputs.bindings_rev }}
           SUFFIX: ${{ inputs.suffix }}
+          LLAMA_CPP_REV_INPUT: ${{ inputs.llama_cpp_rev }}
         run: |
           export CMAKE_BUILD_PARALLEL_LEVEL=$(nproc)
+          [ -z "$LLAMA_CPP_REV_INPUT" ] || export LLAMA_CPP_REV=$LLAMA_CPP_REV_INPUT
           packaging/llama-cpp/package.sh crates
           ls -lh crates
 
