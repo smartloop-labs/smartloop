@@ -59,10 +59,11 @@ image = "0.25.9"
 indexmap = { version = "2.14.2", features = ["serde"] }
 indicatif = "0.18.6"
 libc = "0.2.190"
-# llama.cpp v1.1.0 (Inkling 2) is in no crates.io release yet: these are
-# utilityai/llama-cpp-rs PR #1202, packaged into our registry by
-# .github/workflows/llama-cpp.yml. Back to crates.io once a release has it.
-llama-cpp-2 = { version = "=0.1.162-pr1202.125e891", registry = "smartloop", features = ["mtmd"] }
+# llama.cpp with Inkling 2 and Qwen4 is in no crates.io release yet: these are
+# utilityai/llama-cpp-rs PR #1202 on llama.cpp 218c576, packaged into our
+# registry by .github/workflows/llama-cpp.yml. Back to crates.io once a
+# release has it.
+llama-cpp-2 = { version = "=0.1.162-pr1202.125e891.llama.218c576", registry = "smartloop", features = ["mtmd"] }
 markup5ever_rcdom = "0.38.0"
 md-5 = "0.11.0"
 mime_guess = "2.0.5"

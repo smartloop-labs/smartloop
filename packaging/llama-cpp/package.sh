@@ -11,14 +11,20 @@
 #   packaging/llama-cpp/package.sh [OUT_DIR]
 #
 # Env: BINDINGS_REPO, BINDINGS_REV (full commit), SUFFIX (pre-release tag),
+#      LLAMA_CPP_REV (full ggml-org/llama.cpp commit to put in the bindings in
+#      place of their own submodule; empty keeps theirs),
 #      VERIFY=0 to skip `cargo package`'s build check (it compiles llama.cpp).
 # Writes OUT_DIR/<crate>-<version>.crate and OUT_DIR/version.
 set -euo pipefail
 
-# Default: utilityai/llama-cpp-rs PR #1202 (llama.cpp v1.1.0, adds Inkling 2).
+# Default: utilityai/llama-cpp-rs PR #1202 (bindings for llama.cpp v1.1.0,
+# which adds Inkling 2), on llama.cpp 218c576 (Dec 8, 2026: Qwen4, `qwen4exp`,
+# with its fused-QKV fix). llama.h and mtmd.h match v1.1.0's API.
 BINDINGS_REPO=${BINDINGS_REPO:-https://github.com/ocavue-forks/llama-cpp-rs}
 BINDINGS_REV=${BINDINGS_REV:-125e89165384bdb52c1ba37aa026e9cf3410bc4d}
-SUFFIX=${SUFFIX:-pr1202.${BINDINGS_REV:0:7}}
+LLAMA_CPP_REPO=${LLAMA_CPP_REPO:-https://github.com/ggml-org/llama.cpp}
+LLAMA_CPP_REV=${LLAMA_CPP_REV-218c576c89c83293a58d2d6169a93c0ec39c8b1a}
+SUFFIX=${SUFFIX:-pr1202.${BINDINGS_REV:0:7}${LLAMA_CPP_REV:+.llama.${LLAMA_CPP_REV:0:7}}}
 VERIFY=${VERIFY:-1}
 
 export CARGO_REGISTRIES_SMARTLOOP_INDEX=${CARGO_REGISTRIES_SMARTLOOP_INDEX:-sparse+https://dl.smartloop.ai/crates/}
@@ -33,6 +39,10 @@ git remote add origin "$BINDINGS_REPO"
 git fetch -q --depth 1 origin "$BINDINGS_REV"
 git checkout -q FETCH_HEAD
 git submodule update -q --init --depth 1 --recursive llama-cpp-sys-2/llama.cpp
+if [ -n "$LLAMA_CPP_REV" ]; then
+    git -C llama-cpp-sys-2/llama.cpp fetch -q --depth 1 "$LLAMA_CPP_REPO" "$LLAMA_CPP_REV"
+    git -C llama-cpp-sys-2/llama.cpp checkout -q FETCH_HEAD
+fi
 echo "  llama.cpp $(git -C llama-cpp-sys-2/llama.cpp describe --tags --always 2>/dev/null || git -C llama-cpp-sys-2/llama.cpp rev-parse --short HEAD)"
 
 BASE=$(sed -n 's/^version = "\(.*\)"/\1/p' llama-cpp-2/Cargo.toml | head -1)

@@ -333,6 +333,8 @@ impl LlmFactory {
         // Inkling 2 (`inkling2`, `inkling2_loop`): image tokens are placed by
         // the model's own chat template, so the template-driven MTMD handler.
         (&["inkling"], "MTMDChatHandler"),
+        // Qwen4 (`qwen4exp`): its chat template places the image tokens too.
+        (&["qwen4"], "MTMDChatHandler"),
     ];
 
     /// Stderr tail of the last failed probe.
