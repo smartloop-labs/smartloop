@@ -373,16 +373,19 @@ async fn test_the_read_aloud_models_are_listed_by_their_kind() {
     let response = get("/v1/audio/models?kind=speak").await;
     let listed = response.json();
     let models = listed.as_array().unwrap();
-    assert_eq!(models.len(), 1);
+    assert_eq!(models.len(), 2);
     assert_eq!(models[0]["id"], "kokoro");
     assert_eq!(models[0]["kind"], "speak");
     assert_eq!(models[0]["default"], true);
     // The network, both dictionaries and the voice.
     assert_eq!(models[0]["bytes"], 86_033_585u64 + 3_000_469 + 3_099_517 + 522_240);
+    assert_eq!(models[1]["id"], "kokoro-hq");
+    assert_eq!(models[1]["default"], false);
+    assert_eq!(models[1]["bytes"], 325_532_232u64 + 3_000_469 + 3_099_517 + 522_240);
 
     let response = get("/v1/audio/models").await;
     let every = response.json();
-    assert_eq!(every.as_array().unwrap().len(), 4);
+    assert_eq!(every.as_array().unwrap().len(), 5);
     assert_eq!(get("/v1/audio/models?kind=sing").await.status_code(), 400);
 }
 
@@ -450,4 +453,39 @@ async fn test_what_cannot_be_read_aloud_says_why() {
     assert_eq!(status, 404);
     let (status, _, _) = speak(serde_json::json!({"input": "Hi.", "model": "huge"})).await;
     assert_eq!(status, 404);
+}
+
+/// Every file of `model` in the download cache, at its listed size (sparse).
+fn pretend_downloaded(model: &speech::SpeechModel) -> Vec<std::path::PathBuf> {
+    model
+        .files()
+        .iter()
+        .map(|part| {
+            let path = speech::cached_path(&speech::SpeechModel { file: part.file, ..*model }).unwrap();
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::File::create(&path).unwrap().set_len(part.bytes).unwrap();
+            path
+        })
+        .collect()
+}
+
+#[tokio::test]
+#[serial]
+async fn test_removing_one_kokoro_keeps_what_the_other_shares() {
+    let _home = speech_home();
+    let kokoro = speech::find_model(Some("kokoro")).unwrap();
+    let hq = speech::find_model(Some("kokoro-hq")).unwrap();
+    let standard = pretend_downloaded(kokoro);
+    let full = pretend_downloaded(hq);
+
+    // The standard model is here, so only the full network goes.
+    let (status, _) = call(Method::DELETE, "/v1/audio/models/kokoro-hq").await;
+    assert_eq!(status, 200);
+    assert!(!full[0].exists());
+    assert!(standard.iter().all(|p| p.exists()));
+
+    // With neither left, the dictionaries and voice go too.
+    let (status, _) = call(Method::DELETE, "/v1/audio/models/kokoro").await;
+    assert_eq!(status, 200);
+    assert!(standard.iter().all(|p| !p.exists()));
 }

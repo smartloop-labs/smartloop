@@ -241,9 +241,20 @@ pub const MODELS: &[SpeechModel] = &[
         sha256: "04c658aec1b6008857c2ad10f8c589d4180d0ec427e7e6118ceb487e215c3cd0",
         extras: KOKORO_SHARED,
     },
+    SpeechModel {
+        id: "kokoro-hq",
+        label: "High quality",
+        kind: Kind::Speak,
+        // The full-precision network, with the same dictionaries and voices.
+        file: "kokoro-fp32.onnx",
+        url: "https://huggingface.co/onnx-community/Kokoro-82M-v1.0-ONNX/resolve/1939ad2a8e416c0acfeecc08a694d14ef25f2231/onnx/model.onnx",
+        bytes: 325_532_232,
+        sha256: "8fbea51ea711f2af382e88c833d9e288c6dc82ce5e98421ea61c058ce21a34cb",
+        extras: KOKORO_SHARED,
+    },
 ];
 
-/// Kokoro's dictionaries and its one voice so far.
+/// Kokoro's dictionaries and its one voice so far, shared by both networks.
 const KOKORO_SHARED: &[ModelFile] = &[
     ModelFile {
         file: "kokoro-us_gold.json",
@@ -555,7 +566,9 @@ pub fn download_from(
                 Err(e) if e.is_cancelled() => {
                     for part in model.files() {
                         let _ = discard_partial_file(&dir, part.file);
-                        let _ = std::fs::remove_file(dir.join(part.file));
+                        if !needed_elsewhere(model, part.file) {
+                            let _ = std::fs::remove_file(dir.join(part.file));
+                        }
                     }
                     return Err(SpeechError::Cancelled);
                 }
@@ -589,7 +602,18 @@ fn sha256_of(path: &Path) -> std::io::Result<String> {
     Ok(hex::encode(hasher.finalize()))
 }
 
-/// Remove a downloaded model.  The one shipped with the app stays.
+/// Whether `file` of `model` is also part of another model that is on this
+/// machine, so removing `model` must leave it.
+fn needed_elsewhere(model: &SpeechModel, file: &str) -> bool {
+    MODELS.iter().any(|other| {
+        other.id != model.id
+            && other.files().iter().any(|f| f.file == file)
+            && local_files(other).is_some()
+    })
+}
+
+/// Remove a downloaded model.  The one shipped with the app stays, and so
+/// does any file another model on this machine shares.
 pub fn delete_model(id: &str) -> Result<(), SpeechError> {
     let model = find_model(Some(id))?;
     if is_downloading(model.id) {
@@ -601,6 +625,7 @@ pub fn delete_model(id: &str) -> Result<(), SpeechError> {
     let cached: Vec<PathBuf> = model
         .files()
         .iter()
+        .filter(|part| !needed_elsewhere(model, part.file))
         .filter_map(|part| cached_file(part.file))
         .filter(|path| path.is_file())
         .collect();
