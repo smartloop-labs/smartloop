@@ -199,20 +199,48 @@ mod test_throughput {
     }
 
     #[test]
-    fn test_a_closed_connection_stops_counting_as_a_peer() {
+    fn test_closed_connections_do_not_count_when_judging_slowness() {
         let (clock, now) = manual_clock();
         let stats = TransferStats::new(clock);
-        let mut fast: Vec<_> = (0..2).map(|_| stats.open()).collect();
-        let mut slow = stats.open();
+        let mut open: Vec<_> = (0..3).map(|_| stats.open()).collect();
         for _ in 0..RATE_WINDOW.as_secs() {
             *now.lock() += Duration::from_secs(1);
-            for meter in &mut fast {
-                meter.add(4 * MB);
+            for meter in &mut open {
+                meter.add(MB);
             }
-            slow.add(512 * KB);
         }
-        fast.pop();
-        assert_eq!(slow.slowness(), None);
+        // Four fast connections get through their ranges and close.
+        for _ in 0..4 {
+            let mut done = stats.open();
+            run(&mut done, &now, 16 * MB, 2);
+        }
+        assert!(stats.typical_rate().unwrap() > MB as f64);
+        // Held to the open connections, which run alike, none is slow.
+        for meter in &mut open {
+            assert_eq!(meter.slowness(), None);
+        }
+    }
+
+    #[test]
+    fn test_a_connection_dropped_for_being_slow_is_not_kept_as_a_peer() {
+        let (clock, now) = manual_clock();
+        let stats = TransferStats::new(clock);
+        let mut slow = stats.open();
+        run(&mut slow, &now, 8 * KB, 5);
+        slow.forget();
+        drop(slow);
+        assert_eq!(stats.typical_rate(), None);
+    }
+
+    #[test]
+    fn test_the_typical_rate_includes_closed_connections() {
+        let (clock, now) = manual_clock();
+        let stats = TransferStats::new(clock);
+        assert_eq!(stats.typical_rate(), None);
+        let mut done = stats.open();
+        run(&mut done, &now, 4 * MB, 5);
+        drop(done);
+        assert_eq!(stats.typical_rate(), Some(4.0 * MB as f64));
     }
 }
 
@@ -259,7 +287,9 @@ mod test_low_speed_abort {
 mod test_tail_splitting {
     use super::*;
     use crate::shared::model_fakes::{RangeServer, test_logger};
-    use smartloop::model::downloader::artifact_downloader::SLPArtifactDownloader;
+    use smartloop::model::downloader::artifact_downloader::{
+        DownloadHttp, HeadResponse, Headers, HttpError, SLPArtifactDownloader, StreamResponse, StreamTimeout,
+    };
     use smartloop::model::downloader::ranges::{InFlight, RangeCursor};
 
     #[test]
@@ -282,8 +312,137 @@ mod test_tail_splitting {
         let in_flight = InFlight::new(16);
         let cursor = RangeCursor::new(0, 30);
         in_flight.start(&cursor);
-        assert!(!in_flight.splittable());
         assert!(in_flight.split().is_none());
+    }
+
+    #[test]
+    fn test_a_range_far_behind_is_taken_over_whole() {
+        let in_flight = InFlight::new(16 * MB);
+        let slow = RangeCursor::new(0, 20 * MB - 1);
+        in_flight.start(&slow);
+        assert_eq!(slow.claim(MB), Some((0, MB)));
+        slow.set_rate(Some(500.0 * 1024.0));
+
+        let (taken, rate) = in_flight.steal(6.0 * MB as f64).unwrap();
+        assert_eq!(taken.position(), (MB, 20 * MB - 1));
+        assert_eq!(rate, 500.0 * 1024.0);
+        // The owner stops at what it had already claimed.
+        assert_eq!(slow.claim(1), None);
+    }
+
+    #[test]
+    fn test_a_range_keeping_up_is_left_alone() {
+        let in_flight = InFlight::new(16 * MB);
+        let cursor = RangeCursor::new(0, 20 * MB - 1);
+        in_flight.start(&cursor);
+        cursor.claim(MB);
+        cursor.set_rate(Some(4.0 * MB as f64));
+        assert!(in_flight.steal(6.0 * MB as f64).is_none());
+    }
+
+    #[test]
+    fn test_a_range_with_no_rate_yet_is_left_alone() {
+        let in_flight = InFlight::new(16 * MB);
+        let cursor = RangeCursor::new(0, 20 * MB - 1);
+        in_flight.start(&cursor);
+        cursor.claim(MB);
+        assert!(in_flight.steal(6.0 * MB as f64).is_none());
+    }
+
+    #[test]
+    fn test_a_small_remainder_is_not_worth_a_new_connection() {
+        let in_flight = InFlight::new(16 * MB);
+        let cursor = RangeCursor::new(0, 20 * MB - 1);
+        in_flight.start(&cursor);
+        cursor.claim(20 * MB - 256 * 1024);
+        cursor.set_rate(Some(500.0 * 1024.0));
+        assert!(in_flight.steal(6.0 * MB as f64).is_none());
+    }
+
+    /// A transport whose responses advance a shared test clock per body
+    /// piece: `slow_step` for the range starting at `slow_start`, `step` for
+    /// the rest.
+    struct ClockedHttp {
+        inner: Arc<RangeServer>,
+        now: Arc<parking_lot::Mutex<Duration>>,
+        slow_start: u64,
+        step: Duration,
+        slow_step: Duration,
+    }
+
+    struct ClockedResp {
+        inner: Box<dyn StreamResponse>,
+        now: Arc<parking_lot::Mutex<Duration>>,
+        step: Duration,
+        pause: Duration,
+    }
+
+    impl StreamResponse for ClockedResp {
+        fn status_code(&self) -> u16 {
+            self.inner.status_code()
+        }
+        fn raise_for_status(&self) -> Result<(), HttpError> {
+            self.inner.raise_for_status()
+        }
+        fn next_chunk(&mut self, chunk_size: usize) -> Result<Option<Vec<u8>>, HttpError> {
+            std::thread::sleep(self.pause);
+            *self.now.lock() += self.step;
+            self.inner.next_chunk(chunk_size)
+        }
+        fn header(&self, name: &str) -> Option<String> {
+            self.inner.header(name)
+        }
+    }
+
+    impl DownloadHttp for ClockedHttp {
+        fn head(&self, url: &str) -> Result<HeadResponse, HttpError> {
+            self.inner.head(url)
+        }
+        fn stream(&self, url: &str, headers: &Headers, timeout: StreamTimeout) -> Result<Box<dyn StreamResponse>, HttpError> {
+            let first: u64 = headers["Range"].strip_prefix("bytes=").unwrap().split_once('-').unwrap().0.parse().unwrap();
+            let slow = first == self.slow_start;
+            Ok(Box::new(ClockedResp {
+                inner: self.inner.stream(url, headers, timeout)?,
+                now: Arc::clone(&self.now),
+                step: if slow { self.slow_step } else { self.step },
+                pause: if slow { Duration::from_millis(20) } else { Duration::ZERO },
+            }))
+        }
+    }
+
+    #[test]
+    fn test_a_last_range_stuck_on_a_slow_connection_is_taken_over() {
+        let tmp = tempfile::tempdir().unwrap();
+        let data: Vec<u8> = (0..64u8).collect();
+        let server = RangeServer::new(data.clone());
+        let (clock, now) = manual_clock();
+        // Two 32-byte ranges, too small to split (under 2 x 17); the first crawls at 4 B/s
+        // while the second runs at 20 B/s.
+        let http = Arc::new(ClockedHttp {
+            inner: Arc::clone(&server),
+            now,
+            slow_start: 0,
+            step: Duration::from_millis(200),
+            slow_step: Duration::from_secs(1),
+        });
+        let dl = SLPArtifactDownloader::for_tests(None, test_logger(), None).with_http(http as _);
+        dl.set_connections(Some(2));
+        dl.set_min_split(Some(17));
+        dl.set_clock(Some(clock));
+
+        let part = tmp.path().join("w.part");
+        dl.download_file_chunked("w", "https://x/w", &part, &server.info(), None).unwrap();
+
+        assert_eq!(std::fs::read(&part).unwrap(), data);
+        let ranges = server.ranges();
+        assert!(
+            ranges.iter().any(|r| {
+                let (a, b) = r.strip_prefix("bytes=").unwrap().split_once('-').unwrap();
+                let (a, b): (u64, u64) = (a.parse().unwrap(), b.parse().unwrap());
+                a > 0 && a < 32 && b == 31
+            }),
+            "the slow first range was taken over: {ranges:?}"
+        );
     }
 
     #[test]
