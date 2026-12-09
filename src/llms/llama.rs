@@ -707,6 +707,15 @@ impl Llama {
             .unwrap_or_default()
     }
 
+    /// What to decode for an empty prompt: BOS, or EOS for a model without
+    /// a BOS token (Inkling 2), whose `token_bos()` is -1, never a valid id.
+    pub fn empty_prompt_token(&self) -> LlamaToken {
+        match self.token_bos() {
+            -1 => self.token_eos(),
+            bos => bos,
+        }
+    }
+
     /// Whether `token` ends generation (`llama_vocab_is_eog`).
     pub fn is_eog(&self, token: LlamaToken) -> bool {
         self.model.vocab().is_eog(NativeToken(token))
@@ -840,7 +849,9 @@ impl Llama {
 
         // If the prompt is empty, initialize the completion with BOS so
         // detokenization does not start with a space.
-        let completion_tokens = if prompt_tokens.is_empty() { vec![self.token_bos()] } else { Vec::new() };
+        // A model without a BOS token (`token_bos()` is -1) starts empty.
+        let bos = self.token_bos();
+        let completion_tokens = if prompt_tokens.is_empty() && bos != -1 { vec![bos] } else { Vec::new() };
 
         let run = CompletionRun {
             llama: self,
