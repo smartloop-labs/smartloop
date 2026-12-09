@@ -1735,6 +1735,10 @@ impl ModelService {
             if let Some(cb) = on_model_selected {
                 cb(&ws_model.model_name);
             }
+            // One on-demand model beside the router at a time.  Not keeping
+            // a text copy of this same model either: the vision copy is its
+            // own instance, so that would be two.
+            self.evict_capability_models_hooked(None);
             let load_timer = timing::phase_with("model.load", json!({"model": ws_model.model_name, "slot": "vision"}));
             let loaded = LlmFactory::get_llama_cpp_instance(
                 &gguf_path,
@@ -2022,8 +2026,9 @@ impl ModelService {
     /// on-demand large model) and retry.
     ///
     /// Without eviction the call only returns a model that is already
-    /// resident or fits as things stand, so it never costs a model that is
-    /// already serving.
+    /// resident or fits as things stand.  A model that does load still
+    /// releases the other on-demand models first, so one sits beside the
+    /// router at a time.
     pub fn load_workspace_llm_with(
         &self,
         ws_model: &WorkspaceModel,
@@ -2198,6 +2203,9 @@ impl ModelService {
                 ws_model.context_length()
             );
         }
+        // One on-demand model beside the router at a time: release the
+        // others before this one loads, fit or not.
+        self.evict_capability_models_hooked(Some(&ws_model.model_name));
         match self.load_llama(&gguf_path, &ws_model.model_name, n_ctx, thinking) {
             Ok(llm) => {
                 self.set_cap_llm(&ws_model.model_name, Some(CachedLlm::Loaded(llm.clone())));
@@ -2477,10 +2485,11 @@ impl ModelService {
         );
 
         // Two passes.  The first takes the largest model that is already
-        // resident or fits as things stand, without evicting anything: a
-        // bigger model that does not fit must not cost the smaller capable
+        // resident or fits as things stand, without evicting to make it fit:
+        // a bigger model that does not fit must not cost the smaller capable
         // model already serving — evicting it and then finding the bigger one
-        // still does not fit leaves the step on the tiny default.  Only when
+        // still does not fit leaves the step on the tiny default.  (A model
+        // that fits and loads does release the others, one at a time.)  Only when
         // nothing is resident or fits does the second pass evict prior-step
         // models to make room.  A remote model always resolves, so with one
         // selected the first pass ends on it and nothing is evicted.
@@ -2816,6 +2825,8 @@ impl ModelService {
                     largest.context_length()
                 );
             }
+            // One on-demand model beside the router at a time.
+            self.evict_capability_models_hooked(Some(&largest.model_name));
             let llm = self.load_llama(&gguf_path, &largest.model_name, n_ctx, thinking)?;
             *self.large_llm.write() = Some(llm);
             *self.large_model_name.write() = Some(largest.model_name.clone());
