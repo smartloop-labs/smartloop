@@ -378,10 +378,19 @@ async fn test_the_read_aloud_models_are_listed_by_their_kind() {
     assert_eq!(models[0]["kind"], "speak");
     assert_eq!(models[0]["default"], true);
     // The network, both dictionaries and the voice.
-    assert_eq!(models[0]["bytes"], 86_033_585u64 + 3_000_469 + 3_099_517 + 522_240);
+    assert_eq!(models[0]["bytes"], 86_033_585u64 + 3_000_469 + 3_099_517 + 28 * 522_240);
+    let voices = models[0]["voices"].as_array().unwrap();
+    assert_eq!(voices.len(), 28);
+    let heart = voices.iter().find(|v| v["id"] == "af_heart").unwrap();
+    assert_eq!(heart["name"], "Heart");
+    assert_eq!(heart["accent"], "american");
+    assert_eq!(heart["gender"], "female");
+    assert_eq!(heart["default"], true);
+    assert_eq!(voices.iter().filter(|v| v["default"] == true).count(), 1);
+    assert_eq!(models[1]["voices"].as_array().unwrap().len(), 28);
     assert_eq!(models[1]["id"], "kokoro-hq");
     assert_eq!(models[1]["default"], false);
-    assert_eq!(models[1]["bytes"], 325_532_232u64 + 3_000_469 + 3_099_517 + 522_240);
+    assert_eq!(models[1]["bytes"], 325_532_232u64 + 3_000_469 + 3_099_517 + 28 * 522_240);
 
     let response = get("/v1/audio/models").await;
     let every = response.json();

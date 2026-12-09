@@ -254,7 +254,27 @@ pub const MODELS: &[SpeechModel] = &[
     },
 ];
 
-/// Kokoro's dictionaries and its one voice so far, shared by both networks.
+/// One of Kokoro's voices: 510 style vectors, the same size for every voice.
+macro_rules! voice {
+    ($id:literal, $sha256:literal) => {
+        ModelFile {
+            file: concat!("kokoro-voices-", $id, ".bin"),
+            url: concat!(
+                "https://huggingface.co/onnx-community/Kokoro-82M-v1.0-ONNX/resolve/1939ad2a8e416c0acfeecc08a694d14ef25f2231/voices/",
+                $id,
+                ".bin"
+            ),
+            bytes: 522_240,
+            sha256: $sha256,
+        }
+    };
+}
+
+/// What names a voice file among a model's files.
+const VOICE_PREFIX: &str = "kokoro-voices-";
+
+/// Kokoro's dictionaries and its English voices (American and British),
+/// shared by both networks.
 const KOKORO_SHARED: &[ModelFile] = &[
     ModelFile {
         file: "kokoro-us_gold.json",
@@ -268,18 +288,85 @@ const KOKORO_SHARED: &[ModelFile] = &[
         bytes: 3_099_517,
         sha256: "de8f67be911bb6c659187b4a65fd966b6a30e56350e0f790d763210b053ac475",
     },
-    ModelFile {
-        file: "kokoro-voices-af_heart.bin",
-        url: "https://huggingface.co/onnx-community/Kokoro-82M-v1.0-ONNX/resolve/1939ad2a8e416c0acfeecc08a694d14ef25f2231/voices/af_heart.bin",
-        bytes: 522_240,
-        sha256: "d583ccff3cdca2f7fae535cb998ac07e9fcb90f09737b9a41fa2734ec44a8f0b",
-    },
+    voice!("af_alloy", "c4a6b876047fd7fb472edf4ebd63cfac7c3b958a7cae7c106e8f038ca6308c45"),
+    voice!("af_aoede", "4a004c33430762e2461eedb2013fad808ef4ab3121f5300f554476caf58d8361"),
+    voice!("af_bella", "f69d836209b78eb8c66e75e3cda491e26ea838a3674257e9d4e5703cbaf55c8b"),
+    voice!("af_heart", "d583ccff3cdca2f7fae535cb998ac07e9fcb90f09737b9a41fa2734ec44a8f0b"),
+    voice!("af_jessica", "a240a5e3c15b43563d6e923bdca8ef5613a23471d9b77653694012435df23bd8"),
+    voice!("af_kore", "9be5221b6a941c04b561959b8ff0b06e809444dcc4ab7e75a7b23606f691819e"),
+    voice!("af_nicole", "cd2191ab31b914ed7b318416b0e4440fdf392ddad9106a060819aa600a64f59a"),
+    voice!("af_nova", "18778272caa0d0eebaea251c35fd635f038434f9eee5e691d02a174bd328414f"),
+    voice!("af_river", "00a2bcf82b1d86e8f19902ede58c65ccf6c0e43b44b7d74fad54e5d8933c9c30"),
+    voice!("af_sarah", "4409fbc125afabacc615d94db5398d847006a737b0247d6892b7a9a0007a2f0a"),
+    voice!("af_sky", "4435255c9744f3f31659e0d714ab7689bf65d9e77ec1cce060f083912614f0b9"),
+    voice!("am_adam", "162b035ed91cfc48b6046982184c645f72edcdd1b82843347f605d7bf7b15716"),
+    voice!("am_echo", "3968b92c3c4cd1c4416dbded36c13eaa388a90d5788d02a13e4d781f5f8cf3c3"),
+    voice!("am_eric", "e8b5be17edd1e3636901ce7598baafe2dc8dd8ff707a0c23bf9e461add7e2832"),
+    voice!("am_fenrir", "c27989f741f7ee34d273a39d8a595cc0837d35f5ced9a29b7cc162614616df43"),
+    voice!("am_liam", "52403be32fd047c6a44517cb0bcd6b134f2a18baa73e70ef41651e0eab921ade"),
+    voice!("am_michael", "1d1f21dd8da39c30705cd4c75d039d265e9bc4a2a93ed09bc9e1b1225eb95ba1"),
+    voice!("am_onyx", "da5d135b424164916d75a68ffb4c2abce3d7d5ccc82dd1ee6cf447ce286145e6"),
+    voice!("am_puck", "fcf73c989033e9233e0b98713eca600c8c74dcc1614b37009d5450ff4a2274a0"),
+    voice!("am_santa", "61150cf726ab6c5ed7a99f90a304f91f5a72c00c592e89ec94e5df11c319227a"),
+    voice!("bf_alice", "08afa6ba24da61ea5e8efa139e5aadc938d83f0a6da5a900adaf763ac1da5573"),
+    voice!("bf_emma", "669fe0647f9dd04fcab92f1439a40eeb4c8b4ab1f82e4996fe3d918ce4a63b73"),
+    voice!("bf_isabella", "3754352c4aaa46d17f27654ab7518d65b62ad6163a0f55a5f4330c2da2c4e94f"),
+    voice!("bf_lily", "5e0ee32ebe64a467124976b14e69590746f1c4ce41a12b587a50c862edfea335"),
+    voice!("bm_daniel", "6b3194bbceffb746733cbc22c8f593dd44e401a71d53895a2dca891bc595a1e8"),
+    voice!("bm_fable", "f889083196807b4adb15e9204252165f503b8d33d3982e681c52443c49d798f1"),
+    voice!("bm_george", "c4b235a4c1f2cd3b939fed08b899ce9385638b763f7b73a59616c4fc9bd6c9bc"),
+    voice!("bm_lewis", "b8f671cef828c30e66fdf0b0756a76bba58f6bb3398cbbf27058642acbcedb97"),
 ];
 
 pub const DEFAULT_MODEL: &str = "base";
 pub const DEFAULT_VOICE_MODEL: &str = "kokoro";
 /// The voice read with when none is named.
 pub const DEFAULT_VOICE: &str = "af_heart";
+
+/// A voice of a read-aloud model, described from its id (`af_heart`:
+/// American, female, Heart).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Voice {
+    pub id: &'static str,
+    /// `american` or `british`.
+    pub accent: &'static str,
+    /// `female` or `male`.
+    pub gender: &'static str,
+}
+
+impl Voice {
+    /// The name after the prefix, capitalised: `af_heart` is `Heart`.
+    pub fn name(&self) -> String {
+        let name = self.id.split_once('_').map_or(self.id, |(_, n)| n);
+        let mut chars = name.chars();
+        chars
+            .next()
+            .map(|c| c.to_uppercase().chain(chars).collect())
+            .unwrap_or_default()
+    }
+}
+
+/// The voices `model` reads with, as its files list them; none for a
+/// speech-to-text model.
+pub fn voices(model: &SpeechModel) -> Vec<Voice> {
+    model
+        .extras
+        .iter()
+        .filter_map(|f| f.file.strip_prefix(VOICE_PREFIX)?.strip_suffix(".bin"))
+        .map(|id| {
+            let mut code = id.chars();
+            let accent = match code.next() {
+                Some('b') => "british",
+                _ => "american",
+            };
+            let gender = match code.next() {
+                Some('m') => "male",
+                _ => "female",
+            };
+            Voice { id, accent, gender }
+        })
+        .collect()
+}
 
 /// The model for `id`; none or blank is the default speech-to-text model.
 pub fn find_model(id: Option<&str>) -> Result<&'static SpeechModel, SpeechError> {
@@ -962,7 +1049,7 @@ pub fn synthesize(
         )));
     }
     let voice = voice.map(str::trim).filter(|v| !v.is_empty()).unwrap_or(DEFAULT_VOICE);
-    let style_file = format!("kokoro-voices-{voice}.bin");
+    let style_file = format!("{VOICE_PREFIX}{voice}.bin");
     let Some(style_index) = model.files().iter().position(|f| f.file == style_file) else {
         return Err(SpeechError::BadText(format!("There is no voice called {voice}.")));
     };
@@ -1247,7 +1334,14 @@ mod tests {
     fn kokoro_is_the_network_then_the_dictionaries_then_a_voice() {
         let kokoro = find_model(Some(DEFAULT_VOICE_MODEL)).unwrap();
         let files: Vec<_> = kokoro.files().iter().map(|f| f.file).collect();
-        assert_eq!(files, ["kokoro-q8f16.onnx", "kokoro-us_gold.json", "kokoro-us_silver.json", "kokoro-voices-af_heart.bin"]);
+        assert_eq!(files[..3], ["kokoro-q8f16.onnx", "kokoro-us_gold.json", "kokoro-us_silver.json"]);
+        assert!(files[3..].iter().all(|f| f.starts_with(VOICE_PREFIX)));
+        let listed = voices(kokoro);
+        assert_eq!(listed.len(), 28);
+        assert!(listed.iter().any(|v| v.id == DEFAULT_VOICE));
+        let george = listed.iter().find(|v| v.id == "bm_george").unwrap();
+        assert_eq!((george.accent, george.gender, george.name().as_str()), ("british", "male", "George"));
+        assert!(voices(find_model(Some("base")).unwrap()).is_empty());
     }
 
     /// The real program reading aloud over the pipe: `SLP_SPEECH_BIN` and

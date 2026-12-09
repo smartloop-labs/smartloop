@@ -103,6 +103,23 @@ pub struct SpeechModelResponse {
     pub downloading: bool,
     /// Used when no model is named.
     pub default: bool,
+    /// What a `speak` model can read with; empty for `transcribe`.
+    #[serde(default)]
+    pub voices: Vec<VoiceResponse>,
+}
+
+/// A voice of a read-aloud model.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, utoipa::ToSchema)]
+pub struct VoiceResponse {
+    /// What `voice` takes in `POST /v1/audio/speech`.
+    pub id: String,
+    pub name: String,
+    /// `american` or `british`.
+    pub accent: String,
+    /// `female` or `male`.
+    pub gender: String,
+    /// Used when no voice is named.
+    pub default: bool,
 }
 
 impl From<ModelInfo> for SpeechModelResponse {
@@ -116,6 +133,16 @@ impl From<ModelInfo> for SpeechModelResponse {
             bundled: info.bundled,
             downloading: info.downloading,
             default: info.model.id == info.model.kind.default_model(),
+            voices: speech::voices(info.model)
+                .into_iter()
+                .map(|v| VoiceResponse {
+                    id: v.id.to_string(),
+                    name: v.name(),
+                    accent: v.accent.to_string(),
+                    gender: v.gender.to_string(),
+                    default: v.id == speech::DEFAULT_VOICE,
+                })
+                .collect(),
         }
     }
 }
