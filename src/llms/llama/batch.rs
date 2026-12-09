@@ -330,7 +330,7 @@ impl Llama {
                 };
                 let prefill_start = Instant::now();
                 ctx.clear_kv_cache_seq(Some(seq as u32), None, None)?;
-                let prompt = if item.prompt.is_empty() { vec![self.token_bos()] } else { item.prompt.clone() };
+                let prompt = if item.prompt.is_empty() { vec![self.empty_prompt_token()] } else { item.prompt.clone() };
                 let chunks: Vec<&[LlamaToken]> = prompt.chunks(self.n_batch).collect();
                 let mut last_index = 0;
                 for (c, chunk) in chunks.iter().enumerate() {
