@@ -62,6 +62,35 @@ fn test_a_corrupt_multipart_file_does_not() {
 }
 
 #[test]
+fn test_a_file_with_more_parts_than_threads_verifies() {
+    let data: Vec<u8> = (0..(40 * MIB as usize + 77)).map(|i| (i % 251) as u8).collect();
+    let (_tmp, path) = file_with(&data);
+    let digest = multipart_etag(&data, 5 * MIB as usize);
+    assert_eq!(verify(&path, &digest, None).unwrap(), Verdict::Match);
+}
+
+#[test]
+fn test_corruption_in_the_last_part_is_caught() {
+    let mut data: Vec<u8> = (0..(40 * MIB as usize + 77)).map(|i| (i % 251) as u8).collect();
+    let digest = multipart_etag(&data, 5 * MIB as usize);
+    let last = data.len() - 1;
+    data[last] ^= 0xFF;
+    let (_tmp, path) = file_with(&data);
+    let Verdict::Mismatch { got } = verify(&path, &digest, None).unwrap() else { panic!("expected a mismatch") };
+    assert!(got.ends_with("-9"), "{got}");
+}
+
+#[test]
+fn test_a_multipart_check_honours_a_cancel() {
+    let data = vec![0u8; 20 * MIB as usize];
+    let (_tmp, path) = file_with(&data);
+    let token = CancelToken::new();
+    token.cancel();
+    let digest = multipart_etag(&data, 5 * MIB as usize);
+    assert!(verify(&path, &digest, Some(&token)).unwrap_err().is_cancelled());
+}
+
+#[test]
 fn test_a_part_count_no_size_explains_is_unverifiable() {
     let (_tmp, path) = file_with(b"hello");
     let digest = RemoteDigest::Multipart { md5: "0".repeat(32), parts: 7 };

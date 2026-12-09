@@ -202,6 +202,10 @@ pub struct TransferStats {
     next_id: AtomicU64,
     /// Rates of connections open long enough to be judged.
     judged: Mutex<HashMap<u64, f64>>,
+    /// When each recently closed connection closed, and its rate then; kept
+    /// for [`RATE_WINDOW`] so [`Self::typical_rate`] still has an answer
+    /// when only one connection is left.
+    finished: Mutex<VecDeque<(Duration, f64)>>,
     total: Mutex<RateWindow>,
     received: AtomicU64,
 }
@@ -214,6 +218,7 @@ impl TransferStats {
             clock,
             next_id: AtomicU64::new(0),
             judged: Mutex::new(HashMap::new()),
+            finished: Mutex::new(VecDeque::new()),
             total: Mutex::new(RateWindow::new(now)),
             received: AtomicU64::new(0),
         })
@@ -230,6 +235,7 @@ impl TransferStats {
             stats: Arc::clone(self),
             id: self.next_id.fetch_add(1, Ordering::Relaxed),
             window: RateWindow::new(self.now()),
+            forgotten: false,
         }
     }
 
@@ -243,17 +249,38 @@ impl TransferStats {
         self.total.lock().rate(self.now()).unwrap_or(0.0)
     }
 
-    /// Median rate of the judged connections other than `id`, when there
-    /// are at least [`MIN_PEERS`].
+    /// Median rate of the other judged connections still open, when there
+    /// are at least [`MIN_PEERS`].  Closed connections are left out: the fast
+    /// ones close first, so counting them would hold every open connection
+    /// to the fastest few.
     fn median_excluding(&self, id: u64) -> Option<f64> {
-        let mut rates: Vec<f64> = self.judged.lock().iter().filter(|(k, _)| **k != id).map(|(_, r)| *r).collect();
-        if rates.len() < MIN_PEERS {
-            return None;
-        }
-        rates.sort_by(|a, b| a.total_cmp(b));
-        let mid = rates.len() / 2;
-        Some(if rates.len() % 2 == 0 { (rates[mid - 1] + rates[mid]) / 2.0 } else { rates[mid] })
+        let judged = self.judged.lock();
+        let rates: Vec<f64> = judged.iter().filter(|(k, _)| **k != id).map(|(_, r)| *r).collect();
+        (rates.len() >= MIN_PEERS).then(|| median(rates))
     }
+
+    /// The rate a fresh connection can expect: the median of the judged and
+    /// recently closed connections, when there is any.
+    pub fn typical_rate(&self) -> Option<f64> {
+        let mut finished = self.finished.lock();
+        prune_finished(&mut finished, self.now());
+        let judged = self.judged.lock();
+        let rates: Vec<f64> = judged.values().copied().chain(finished.iter().map(|(_, r)| *r)).collect();
+        (!rates.is_empty()).then(|| median(rates))
+    }
+}
+
+/// Drop closed connections' rates older than [`RATE_WINDOW`].
+fn prune_finished(finished: &mut VecDeque<(Duration, f64)>, now: Duration) {
+    while finished.front().is_some_and(|(at, _)| now.saturating_sub(*at) > RATE_WINDOW) {
+        finished.pop_front();
+    }
+}
+
+fn median(mut rates: Vec<f64>) -> f64 {
+    rates.sort_by(|a, b| a.total_cmp(b));
+    let mid = rates.len() / 2;
+    if rates.len() % 2 == 0 { (rates[mid - 1] + rates[mid]) / 2.0 } else { rates[mid] }
 }
 
 /// One open connection's view of its own throughput.
@@ -261,6 +288,8 @@ pub struct ConnectionMeter {
     stats: Arc<TransferStats>,
     id: u64,
     window: RateWindow,
+    /// Closed for being slow, so its rate is left out of the typical rate.
+    forgotten: bool,
 }
 
 impl ConnectionMeter {
@@ -275,6 +304,16 @@ impl ConnectionMeter {
                 self.stats.judged.lock().insert(self.id, rate);
             }
         }
+    }
+
+    /// Bytes per second so far; `None` in the first second.
+    pub fn rate(&mut self) -> Option<f64> {
+        self.window.rate(self.stats.now())
+    }
+
+    /// Leave this connection's rate out of the typical rate once it closes.
+    pub fn forget(&mut self) {
+        self.forgotten = true;
     }
 
     /// Whether this connection should be dropped and reissued.  Only once it
@@ -296,6 +335,14 @@ impl ConnectionMeter {
 impl Drop for ConnectionMeter {
     fn drop(&mut self) {
         self.stats.judged.lock().remove(&self.id);
+        if !self.forgotten {
+            let now = self.stats.now();
+            if let Some(rate) = self.window.rate(now) {
+                let mut finished = self.stats.finished.lock();
+                prune_finished(&mut finished, now);
+                finished.push_back((now, rate));
+            }
+        }
     }
 }
 
@@ -318,12 +365,14 @@ struct CursorState {
 pub struct RangeCursor {
     start: u64,
     state: Mutex<CursorState>,
+    /// The owner's connection rate, once it has one.
+    rate: Mutex<Option<f64>>,
 }
 
 impl RangeCursor {
     /// A cursor over `start..=end`.
     pub fn new(start: u64, end: u64) -> Arc<Self> {
-        Arc::new(Self { start, state: Mutex::new(CursorState { next: start, end }) })
+        Arc::new(Self { start, state: Mutex::new(CursorState { next: start, end }), rate: Mutex::new(None) })
     }
 
     /// First byte of the range as it was handed out.
@@ -353,6 +402,17 @@ impl RangeCursor {
         let offset = state.next;
         state.next += take;
         Some((offset, take))
+    }
+
+    /// Record the owner's current connection rate (`None` for a connection
+    /// too new to have one).
+    pub fn set_rate(&self, rate: Option<f64>) {
+        *self.rate.lock() = rate;
+    }
+
+    /// The owner's connection rate, when known.
+    pub fn rate(&self) -> Option<f64> {
+        *self.rate.lock()
     }
 
     /// Give back a claim whose write failed.
@@ -391,9 +451,9 @@ impl InFlight {
         self.cursors.lock().retain(|c| !Arc::ptr_eq(c, cursor));
     }
 
-    /// Whether some range has enough left to split.
-    pub fn splittable(&self) -> bool {
-        self.cursors.lock().iter().any(|c| c.remaining() >= 2 * self.min_split)
+    /// True when no range is in flight.
+    pub fn is_empty(&self) -> bool {
+        self.cursors.lock().is_empty()
     }
 
     /// Take the upper half of the range with the most bytes left, as a new
@@ -415,7 +475,48 @@ impl InFlight {
         cursors.push(Arc::clone(&taken));
         Some(taken)
     }
+
+    /// Take everything the slowest range has left, as a new tracked range,
+    /// when a fresh connection at `typical` bytes per second would finish it
+    /// [`STEAL_FACTOR`] times sooner, its setup included.  The owner stops at
+    /// the bytes it has already claimed.  Returns the range and the owner's
+    /// rate; `None` when no range is that far behind.
+    pub fn steal(&self, typical: f64) -> Option<(Arc<RangeCursor>, f64)> {
+        if typical <= 0.0 {
+            return None;
+        }
+        let mut cursors = self.cursors.lock();
+        let (victim, rate) = cursors
+            .iter()
+            .filter_map(|c| {
+                let rate = c.rate()?;
+                let remaining = c.remaining() as f64;
+                let own = remaining / rate.max(1.0);
+                let fresh = remaining / typical + STEAL_OVERHEAD.as_secs_f64();
+                (remaining > 0.0 && own > fresh * STEAL_FACTOR).then_some((c, rate, own))
+            })
+            .max_by(|a, b| a.2.total_cmp(&b.2))
+            .map(|(c, rate, _)| (Arc::clone(c), rate))?;
+        let taken = {
+            let mut state = victim.state.lock();
+            if state.next > state.end || state.next == 0 {
+                return None;
+            }
+            let taken = RangeCursor::new(state.next, state.end);
+            state.end = state.next - 1;
+            taken
+        };
+        cursors.push(Arc::clone(&taken));
+        Some((taken, rate))
+    }
 }
+
+/// How much sooner a fresh connection must be expected to finish a range's
+/// remainder before [`InFlight::steal`] takes it.
+pub const STEAL_FACTOR: f64 = 2.0;
+/// What opening a fresh connection is reckoned to cost, in the
+/// [`InFlight::steal`] comparison.
+pub const STEAL_OVERHEAD: Duration = Duration::from_secs(1);
 
 /// How long the tuner watches one connection count before deciding.
 pub const PROBE_WINDOW: Duration = Duration::from_secs(10);

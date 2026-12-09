@@ -1875,11 +1875,14 @@ impl SLPArtifactDownloader {
             let mut out = OpenOptions::new().read(true).write(true).open(dest)?;
             out.seek(SeekFrom::Start(cur_start))?;
             let mut meter = file.stats.open();
+            cursor.set_rate(None);
             let mut slow = None;
             while let Some(chunk) = resp.next_chunk(RANGE_READ_SIZE)? {
                 self.cancel_token().check(flat_name)?;
                 meter.add(chunk.len() as u64);
+                cursor.set_rate(meter.rate());
                 if let Some(why) = meter.slowness() {
+                    meter.forget();
                     // Dropping `resp` closes the connection; the retry asks
                     // again from the next unwritten byte on a fresh one.
                     // What arrived in this read is still written below.
@@ -2035,29 +2038,56 @@ impl SLPArtifactDownloader {
         let threads = self.connections_override.lock().unwrap_or(MAX_CONNECTIONS);
         let token = self.cancel_token();
         // Once the queue is empty an idle connection splits the largest range
-        // still in flight, so the tail is shared rather than left to one.
+        // still in flight, or takes over one that has fallen far behind, so
+        // the tail is shared rather than left to one connection.  Idle
+        // connections wait for that until no range is left in flight.
         let in_flight = InFlight::new(self.min_split_override.lock().unwrap_or(MIN_SPLIT));
-        let nothing_left = || queue.lock().is_empty() && (hook.is_some() || !in_flight.splittable());
+        let nothing_left = || {
+            let queue = queue.lock();
+            queue.is_empty() && (hook.is_some() || in_flight.is_empty())
+        };
+        let next_range = || -> Option<Arc<RangeCursor>> {
+            {
+                // Started under the queue lock, so no range is ever neither
+                // queued nor in flight while it waits to be fetched.
+                let mut queue = queue.lock();
+                if let Some((start, end)) = queue.pop_front() {
+                    let cursor = RangeCursor::new(start, end);
+                    in_flight.start(&cursor);
+                    return Some(cursor);
+                }
+            }
+            if hook.is_some() {
+                return None;
+            }
+            if let Some(cursor) = in_flight.split() {
+                let (start, end) = cursor.position();
+                self.logger.info(&format!("[split] {flat_name}: taking bytes {start}-{end} from a busy range"));
+                return Some(cursor);
+            }
+            let (cursor, rate) = in_flight.steal(file.stats.typical_rate()?)?;
+            let (start, end) = cursor.position();
+            self.logger.info(&format!(
+                "[steal] {flat_name}: taking bytes {start}-{end} from a connection at {:.1} KB/s",
+                rate / 1024.0
+            ));
+            Some(cursor)
+        };
 
         let raised = run_workers(
             threads,
             || {
-                let _permit =
-                    permits.acquire(|| failed.load(Ordering::SeqCst) || token.cancelled() || nothing_left())?;
-                let next = queue.lock().pop_front();
-                let cursor = match next {
-                    Some((start, end)) => {
-                        let cursor = RangeCursor::new(start, end);
-                        in_flight.start(&cursor);
-                        cursor
+                let (_permit, cursor) = loop {
+                    let permit =
+                        permits.acquire(|| failed.load(Ordering::SeqCst) || token.cancelled() || nothing_left())?;
+                    match next_range() {
+                        Some(cursor) => break (permit, cursor),
+                        None if hook.is_some() => return None,
+                        None => {
+                            drop(permit);
+                            std::thread::sleep(IDLE_RECHECK);
+                        }
                     }
-                    None if hook.is_none() => {
-                        let cursor = in_flight.split()?;
-                        let (start, end) = cursor.position();
-                        self.logger.info(&format!("[split] {flat_name}: taking bytes {start}-{end} from a busy range"));
-                        cursor
-                    }
-                    None => return None,
                 };
                 let (start, end) = cursor.position();
                 let result = match &hook {
@@ -2327,6 +2357,10 @@ impl SLPArtifactDownloader {
         self.run_download_artifacts(&artifacts, &local_dir, progress_callback, "Model", &display_model_name(&model_name))
     }
 }
+
+/// How often an idle connection looks again for a range to split or take
+/// over while others are still in flight.
+const IDLE_RECHECK: Duration = Duration::from_millis(100);
 
 /// What every range of one chunked file shares.
 struct ChunkedFile<'a> {
