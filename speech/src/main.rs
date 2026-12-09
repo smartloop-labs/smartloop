@@ -12,15 +12,21 @@
 //! `slp-speech --voice <kokoro onnx> --dict <us_gold> --dict <us_silver>`
 //! reads aloud instead (see [`voice`]).  It writes `{"ready":true}` too; a
 //! request is one line of JSON, `{"text":…,"style":<voice file>,"speed":1.0}`,
-//! and the answer is a line `{"samples":N,"ms":…}` followed by N samples (f32,
-//! little endian, mono, 24 kHz), or `{"error":…}`.  `--say <text> --style
-//! <voice file> --out <wav>` reads one text into a file and exits.
+//! answered a sentence at a time: a line `{"samples":N,"last":false}` followed
+//! by N samples (f32, little endian, mono, 24 kHz) for each, then
+//! `{"samples":0,"last":true,"ms":…}`.  A line `{"cancel":true}` sent while
+//! it reads stops it after the sentence in hand, and the closing line says
+//! `"cancelled":true`; one that arrives after the closing line is ignored.
+//! A failure is `{"error":…}`, which also ends the request.  `--say <text>
+//! --style <voice file> --out <wav>` reads one text into a file and exits.
 
 mod g2p;
 mod voice;
 
 use std::io::{self, BufRead, BufWriter, Read, Write};
+use std::collections::VecDeque;
 use std::path::Path;
+use std::sync::mpsc;
 use std::time::Instant;
 
 use whisper_rs::{
@@ -164,17 +170,28 @@ fn speak_main(
         return;
     }
 
-    let stdin = io::stdin();
-    let mut input = stdin.lock();
+    // Lines are read on a thread of their own, so a cancel can be heard
+    // while a request is being read aloud.
+    let (lines, incoming) = mpsc::channel::<String>();
+    std::thread::spawn(move || {
+        for line in io::stdin().lock().lines() {
+            let Ok(line) = line else { return };
+            if lines.send(line).is_err() {
+                return;
+            }
+        }
+    });
+    let mut pending: VecDeque<String> = VecDeque::new();
     let mut out = BufWriter::new(io::stdout().lock());
     say(&mut out, "{\"ready\":true}");
-    let mut line = String::new();
     loop {
-        line.clear();
-        match input.read_line(&mut line) {
-            Ok(0) | Err(_) => return, // the framework closed the pipe
-            Ok(_) => {}
-        }
+        let line = match pending.pop_front() {
+            Some(line) => line,
+            None => match incoming.recv() {
+                Ok(line) => line,
+                Err(_) => return, // the framework closed the pipe
+            },
+        };
         if line.len() > MAX_TEXT {
             say(&mut out, &error("the text is too long"));
             continue;
@@ -186,6 +203,10 @@ fn speak_main(
                 continue;
             }
         };
+        // A cancel for a request that has already ended.
+        if request.get("cancel").is_some() {
+            continue;
+        }
         let text = request.get("text").and_then(|v| v.as_str()).unwrap_or("");
         let Some(style) = request.get("style").and_then(|v| v.as_str()) else {
             say(&mut out, &error("no voice was given"));
@@ -193,19 +214,35 @@ fn speak_main(
         };
         let speed = request.get("speed").and_then(|v| v.as_f64()).unwrap_or(1.0) as f32;
         let at = Instant::now();
-        match kokoro.speak(text, Path::new(style), speed.clamp(0.5, 2.0)) {
-            Ok(samples) => {
-                say(
-                    &mut out,
-                    &format!("{{\"samples\":{},\"ms\":{}}}", samples.len(), at.elapsed().as_millis()),
-                );
-                let mut bytes = Vec::with_capacity(samples.len() * 4);
-                for s in &samples {
-                    bytes.extend_from_slice(&s.to_le_bytes());
-                }
-                let _ = out.write_all(&bytes);
-                let _ = out.flush();
+        let mut cancelled = false;
+        let outcome = kokoro.speak_each(text, Path::new(style), speed.clamp(0.5, 2.0), |chunk| {
+            say(&mut out, &format!("{{\"samples\":{},\"last\":false}}", chunk.len()));
+            let mut bytes = Vec::with_capacity(chunk.len() * 4);
+            for s in &chunk {
+                bytes.extend_from_slice(&s.to_le_bytes());
             }
+            let _ = out.write_all(&bytes);
+            let _ = out.flush();
+            // Anything other than a cancel waits for its turn.
+            while let Ok(line) = incoming.try_recv() {
+                if serde_json::from_str::<serde_json::Value>(line.trim())
+                    .is_ok_and(|v| v.get("cancel").is_some())
+                {
+                    cancelled = true;
+                } else {
+                    pending.push_back(line);
+                }
+            }
+            !cancelled
+        });
+        match outcome {
+            Ok(_) => say(
+                &mut out,
+                &format!(
+                    "{{\"samples\":0,\"last\":true,\"cancelled\":{cancelled},\"ms\":{}}}",
+                    at.elapsed().as_millis()
+                ),
+            ),
             Err(e) => say(&mut out, &error(&e.to_string())),
         }
     }

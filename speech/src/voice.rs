@@ -17,7 +17,7 @@ const SENTENCE_GAP: f64 = 0.22;
 const PARAGRAPH_GAP: f64 = 0.45;
 /// Kokoro reads at most 510 phonemes at once; sentences longer than this are split.
 const MAX_PHONEMES: usize = 400;
-/// Peak level of what is read.
+/// Peak level of each sentence read.
 const PEAK: f32 = 0.89;
 
 /// Kokoro's phoneme ids (from the model's `config.json`).
@@ -45,35 +45,56 @@ impl Kokoro {
         Ok(Kokoro { session, dict, vocab })
     }
 
-    /// Read `text` aloud with the voice in `style` at `speed` (1 = normal).
-    /// Blank lines are longer pauses.
+    /// Read `text` aloud with the voice in `style` at `speed` (1 = normal),
+    /// all of it at once.
     pub fn speak(&mut self, text: &str, style: &Path, speed: f32) -> Result<Vec<f32>> {
+        let mut samples = Vec::new();
+        self.speak_each(text, style, speed, |chunk| {
+            samples.extend(chunk);
+            true
+        })?;
+        Ok(samples)
+    }
+
+    /// Read `text` aloud a sentence at a time, handing each to `on_chunk` as
+    /// soon as it is made, the pause before it included.  Blank lines are
+    /// longer pauses.  `on_chunk` answers whether to go on; the answer is
+    /// whether every sentence was read.
+    pub fn speak_each(
+        &mut self,
+        text: &str,
+        style: &Path,
+        speed: f32,
+        mut on_chunk: impl FnMut(Vec<f32>) -> bool,
+    ) -> Result<bool> {
         let styles = read_styles(style)?;
-        let mut samples: Vec<f32> = Vec::new();
-        let gap = |s: f64| vec![0f32; (s * SAMPLE_RATE as f64) as usize];
-        for (pi, paragraph) in text.split("\n\n").map(str::trim).filter(|p| !p.is_empty()).enumerate() {
-            if pi > 0 {
-                samples.extend(gap(PARAGRAPH_GAP - SENTENCE_GAP));
+        let gap = |s: f64| (s * SAMPLE_RATE as f64) as usize;
+        let mut pause = 0;
+        let mut any = false;
+        for paragraph in text.split("\n\n").map(str::trim).filter(|p| !p.is_empty()) {
+            if any {
+                pause = gap(PARAGRAPH_GAP);
             }
             for sentence in sentences(paragraph) {
                 for phrase in split_long(self.dict.phrase(&sentence)) {
                     if phrase.is_empty() {
                         continue;
                     }
-                    let audio = self.synthesize(&phrase.phonemes, &styles, speed)?;
-                    samples.extend(trim(audio));
-                    samples.extend(gap(SENTENCE_GAP));
+                    let audio = trim(self.synthesize(&phrase.phonemes, &styles, speed)?);
+                    let mut chunk = vec![0f32; pause];
+                    chunk.extend(level(audio));
+                    any = true;
+                    if !on_chunk(chunk) {
+                        return Ok(false);
+                    }
+                    pause = gap(SENTENCE_GAP);
                 }
             }
         }
-        if samples.is_empty() {
+        if !any {
             bail!("there is nothing to say in the text");
         }
-        // The last pause is not part of it.
-        samples.truncate(samples.len().saturating_sub(gap(SENTENCE_GAP).len()));
-        let peak = samples.iter().fold(0f32, |m, v| m.max(v.abs())).max(1e-6);
-        samples.iter_mut().for_each(|v| *v *= PEAK / peak);
-        Ok(samples)
+        Ok(true)
     }
 
     fn synthesize(&mut self, phonemes: &str, styles: &[f32], speed: f32) -> Result<Vec<f32>> {
@@ -149,6 +170,14 @@ fn split_long(p: g2p::Phrase) -> Vec<g2p::Phrase> {
     let mut out = split_long(left);
     out.extend(split_long(right));
     out
+}
+
+/// A sentence brought to [`PEAK`]: each is levelled on its own, since what
+/// follows isn't made yet when it is sent.
+fn level(mut audio: Vec<f32>) -> Vec<f32> {
+    let peak = audio.iter().fold(0f32, |m, v| m.max(v.abs())).max(1e-6);
+    audio.iter_mut().for_each(|v| *v *= PEAK / peak);
+    audio
 }
 
 /// Cut the silence around a sentence, keeping a little.

@@ -402,10 +402,31 @@ async fn test_the_read_aloud_models_are_listed_by_their_kind() {
 struct SpeakerStandIn;
 
 impl SpeakerStandIn {
-    /// Answers with a tenth of a second of quiet per character.
+    /// Answers with a tenth of a second of quiet per character, a word at a
+    /// time.
     fn quiet() -> Self {
-        speech::set_speaker(Some(Arc::new(|text: &str| {
-            Ok(vec![0.0; text.chars().count() * 2_400])
+        speech::set_speaker(Some(Arc::new(|text: &str, on_chunk: &mut dyn FnMut(&[f32]) -> bool| {
+            for word in text.split_whitespace() {
+                if !on_chunk(&vec![0.0; word.chars().count() * 2_400]) {
+                    break;
+                }
+            }
+            Ok(())
+        })));
+        SpeakerStandIn
+    }
+
+    /// Reads without end until told to stop, then raises `stopped`.
+    fn endless(stopped: Arc<std::sync::atomic::AtomicBool>) -> Self {
+        speech::set_speaker(Some(Arc::new(move |_: &str, on_chunk: &mut dyn FnMut(&[f32]) -> bool| {
+            for _ in 0..100_000 {
+                if !on_chunk(&[0.0; 2_400]) {
+                    stopped.store(true, std::sync::atomic::Ordering::SeqCst);
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            Ok(())
         })));
         SpeakerStandIn
     }
@@ -497,4 +518,61 @@ async fn test_removing_one_kokoro_keeps_what_the_other_shares() {
     let (status, _) = call(Method::DELETE, "/v1/audio/models/kokoro").await;
     assert_eq!(status, 200);
     assert!(standard.iter().all(|p| !p.exists()));
+}
+
+#[tokio::test]
+#[serial]
+async fn test_pcm_is_streamed_a_piece_at_a_time() {
+    let _stand_in = SpeakerStandIn::quiet();
+    let (status, kind, body) = speak(serde_json::json!({"input": "Hello there.", "response_format": "pcm"})).await;
+    assert_eq!(status, 200);
+    assert_eq!(kind.as_deref(), Some("audio/pcm"));
+    // "Hello" and "there." at 24 kHz, 16-bit, with no header.
+    assert_eq!(body.len(), (5 + 6) * 2_400 * 2);
+}
+
+#[tokio::test]
+#[serial]
+async fn test_a_speed_or_format_not_taken_says_so() {
+    let _stand_in = SpeakerStandIn::quiet();
+    let (status, _, _) = speak(serde_json::json!({"input": "Hi.", "response_format": "mp3"})).await;
+    assert_eq!(status, 400);
+    let (status, _, _) = speak(serde_json::json!({"input": "Hi.", "speed": 5.0})).await;
+    assert_eq!(status, 400);
+    // OpenAI's range is taken, and so is its instructions field.
+    let (status, _, _) = speak(serde_json::json!({"input": "Hi.", "speed": 3.0, "instructions": "Cheerful."})).await;
+    assert_eq!(status, 200);
+}
+
+#[tokio::test]
+#[serial]
+async fn test_a_failure_before_the_first_sentence_is_an_error_not_a_stream() {
+    let _stand_in = SpeakerStandIn::quiet();
+    let (status, _, _) = speak(serde_json::json!({"input": "Hi.", "voice": "nobody", "response_format": "pcm"})).await;
+    assert_eq!(status, 400);
+}
+
+#[tokio::test]
+#[serial]
+async fn test_a_client_that_goes_stops_the_reading() {
+    let stopped = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let _stand_in = SpeakerStandIn::endless(Arc::clone(&stopped));
+    let request = Request::builder()
+        .method(Method::POST)
+        .uri("/v1/audio/speech")
+        .header("content-type", "application/json")
+        .body(Body::from(serde_json::json!({"input": "On and on.", "response_format": "pcm"}).to_string()))
+        .unwrap();
+    let response = smartloop::api::app().oneshot(request).await.expect("the app answers");
+    assert_eq!(response.status().as_u16(), 200);
+    let mut body = response.into_body();
+    assert!(body.frame().await.is_some(), "a first piece arrives");
+    drop(body);
+    for _ in 0..200 {
+        if stopped.load(std::sync::atomic::Ordering::SeqCst) {
+            return;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    panic!("the reading went on after the client left");
 }

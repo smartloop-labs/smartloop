@@ -404,9 +404,11 @@ pub fn set_transcriber(transcriber: Option<Transcriber>) {
     *TRANSCRIBER.lock() = transcriber;
 }
 
-/// Something that reads text aloud (test seam for the program): mono
-/// samples at [`VOICE_SAMPLE_RATE`].
-pub type Speaker = Arc<dyn Fn(&str) -> Result<Vec<f32>, SpeechError> + Send + Sync>;
+/// Something that reads text aloud (test seam for the program): it hands
+/// mono samples at [`VOICE_SAMPLE_RATE`] to the callback a piece at a time,
+/// and stops when the callback answers `false`.
+pub type Speaker =
+    Arc<dyn Fn(&str, &mut dyn FnMut(&[f32]) -> bool) -> Result<(), SpeechError> + Send + Sync>;
 
 static SPEAKER: Lazy<Mutex<Option<Speaker>>> = Lazy::new(|| Mutex::new(None));
 
@@ -906,29 +908,52 @@ fn ask(engine: &mut Engine, samples: &[f32]) -> Result<String, SpeechError> {
     reply_text(&reply)
 }
 
-/// Have the program read `text` with the voice in `style`: a line of JSON
-/// in, a line saying how many samples and then the samples out.
-fn ask_to_speak(engine: &mut Engine, text: &str, style: &Path, speed: f32) -> Result<Vec<f32>, SpeechError> {
+/// Have the program read `text` with the voice in `style`, a sentence at a
+/// time: each is handed to `on_chunk`, and when that answers `false` the
+/// program is told to stop.  Either way the reply is read to its end, so the
+/// pipe stays in step for the next request.
+fn ask_to_speak(
+    engine: &mut Engine,
+    text: &str,
+    style: &Path,
+    speed: f32,
+    on_chunk: &mut dyn FnMut(&[f32]) -> bool,
+) -> Result<(), SpeechError> {
     let failed = |e: std::io::Error| SpeechError::SpeakFailed(e.to_string());
     let request = serde_json::json!({"text": text, "style": style, "speed": speed});
     writeln!(engine.input, "{request}").map_err(failed)?;
     engine.input.flush().map_err(failed)?;
-    let reply = read_reply(&mut engine.output)?;
-    if let Some(why) = reply_error(&reply) {
-        return Err(SpeechError::SpeakFailed(why));
+    let mut stopped = false;
+    loop {
+        let reply = read_reply(&mut engine.output)?;
+        if let Some(why) = reply_error(&reply) {
+            return Err(SpeechError::SpeakFailed(why));
+        }
+        if reply.get("last").and_then(Value::as_bool) == Some(true) {
+            break;
+        }
+        let count = reply
+            .get("samples")
+            .and_then(Value::as_u64)
+            .ok_or_else(|| SpeechError::SpeakFailed("slp-speech said nothing of the samples".into()))?
+            as usize;
+        let mut bytes = vec![0u8; count * 4];
+        engine.output.read_exact(&mut bytes).map_err(failed)?;
+        if stopped {
+            continue;
+        }
+        let samples: Vec<f32> = bytes
+            .chunks_exact(4)
+            .map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+            .collect();
+        if !on_chunk(&samples) {
+            stopped = true;
+            writeln!(engine.input, "{}", serde_json::json!({"cancel": true})).map_err(failed)?;
+            engine.input.flush().map_err(failed)?;
+        }
     }
-    let count = reply
-        .get("samples")
-        .and_then(Value::as_u64)
-        .ok_or_else(|| SpeechError::SpeakFailed("slp-speech said nothing of the samples".into()))?
-        as usize;
-    let mut bytes = vec![0u8; count * 4];
-    engine.output.read_exact(&mut bytes).map_err(failed)?;
     engine.used = Instant::now();
-    Ok(bytes
-        .chunks_exact(4)
-        .map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]]))
-        .collect())
+    Ok(())
 }
 
 /// Let go of either program once it has sat unused for [`keep_alive`].
@@ -958,7 +983,7 @@ fn reap_when_idle() {
 /// handed the model's files.
 fn with_engine<T>(
     model: &'static SpeechModel,
-    f: impl Fn(&mut Engine, &[PathBuf]) -> Result<T, SpeechError>,
+    mut f: impl FnMut(&mut Engine, &[PathBuf]) -> Result<T, SpeechError>,
 ) -> Result<T, SpeechError> {
     let program = program_path().ok_or(SpeechError::NotInstalled)?;
     let files = model_files(model)?;
@@ -1031,13 +1056,32 @@ pub fn transcribe(samples: &[f32], id: Option<&str>) -> Result<String, SpeechErr
 
 /// `text` read aloud by the model `id` (the default voice model when `None`)
 /// in `voice` (its default when `None`), at `speed` (1 = normal): mono
-/// samples at [`VOICE_SAMPLE_RATE`].  Blocking.
+/// samples at [`VOICE_SAMPLE_RATE`], all at once.  Blocking.
 pub fn synthesize(
     text: &str,
     id: Option<&str>,
     voice: Option<&str>,
     speed: f32,
 ) -> Result<Vec<f32>, SpeechError> {
+    let mut samples = Vec::new();
+    synthesize_each(text, id, voice, speed, &mut |chunk| {
+        samples.extend_from_slice(chunk);
+        true
+    })?;
+    Ok(samples)
+}
+
+/// [`synthesize`] a sentence at a time: each is handed to `on_chunk` as soon
+/// as it is made, and reading stops after one it answers `false` to.  A
+/// failure after the first sentence is not retried, as that would repeat
+/// what was heard.  Blocking.
+pub fn synthesize_each(
+    text: &str,
+    id: Option<&str>,
+    voice: Option<&str>,
+    speed: f32,
+    on_chunk: &mut dyn FnMut(&[f32]) -> bool,
+) -> Result<(), SpeechError> {
     let model = find_kind(id, Kind::Speak)?;
     let text = text.trim();
     if text.is_empty() {
@@ -1055,12 +1099,30 @@ pub fn synthesize(
     };
     let stand_in = SPEAKER.lock().clone();
     if let Some(speaker) = stand_in {
-        return speaker(text);
+        return speaker(text, on_chunk);
     }
     let speed = if speed.is_finite() { speed.clamp(0.5, 2.0) } else { 1.0 };
+    let mut heard = false;
     with_engine(model, |engine, files| {
-        ask_to_speak(engine, text, &files[style_index], speed)
-    })
+        let mut count = |chunk: &[f32]| {
+            heard = true;
+            on_chunk(chunk)
+        };
+        match ask_to_speak(engine, text, &files[style_index], speed, &mut count) {
+            // Part was heard: a retry would read it again.
+            Err(e) if heard => Ok(Err(e)),
+            outcome => outcome.map(Ok),
+        }
+    })?
+}
+
+/// Mono samples as 16-bit little-endian PCM.
+pub fn encode_pcm16(samples: &[f32]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(samples.len() * 2);
+    for s in samples {
+        out.extend_from_slice(&((s.clamp(-1.0, 1.0) * 32767.0) as i16).to_le_bytes());
+    }
+    out
 }
 
 /// Mono samples as a 16-bit PCM WAV file.
@@ -1079,9 +1141,7 @@ pub fn encode_wav(samples: &[f32], rate: u32) -> Vec<u8> {
     out.extend_from_slice(&16u16.to_le_bytes());
     out.extend_from_slice(b"data");
     out.extend_from_slice(&data_len.to_le_bytes());
-    for s in samples {
-        out.extend_from_slice(&((s.clamp(-1.0, 1.0) * 32767.0) as i16).to_le_bytes());
-    }
+    out.extend(encode_pcm16(samples));
     out
 }
 
@@ -1354,16 +1414,31 @@ mod tests {
         let kokoro = find_model(Some(DEFAULT_VOICE_MODEL)).unwrap();
         let files: Vec<PathBuf> = kokoro.files().iter().map(|f| dir.join(f.file)).collect();
         let mut engine = start(&program, &files[0], &program_args(kokoro, &files)).expect("starts");
-        let first = ask_to_speak(&mut engine, "Hello there. This is a test.", &files[3], 1.0).unwrap();
+        let voice = dir.join(format!("{VOICE_PREFIX}{DEFAULT_VOICE}.bin"));
+        // Every sentence, each as its own chunk.
+        let mut read = |engine: &mut Engine, text: &str, style: &Path, stop_after: usize| {
+            let mut chunks: Vec<usize> = Vec::new();
+            ask_to_speak(engine, text, style, 1.0, &mut |c| {
+                chunks.push(c.len());
+                chunks.len() < stop_after
+            })
+            .map(|()| chunks)
+        };
+        let first = read(&mut engine, "Hello there. This is a test.", &voice, usize::MAX).unwrap();
+        assert_eq!(first.len(), 2, "{first:?}");
         // Two sentences at 24 kHz: well over a second, well under ten.
-        assert!(first.len() > VOICE_SAMPLE_RATE as usize, "{}", first.len());
-        assert!(first.len() < 10 * VOICE_SAMPLE_RATE as usize, "{}", first.len());
+        let total: usize = first.iter().sum();
+        assert!(total > VOICE_SAMPLE_RATE as usize, "{total}");
+        assert!(total < 10 * VOICE_SAMPLE_RATE as usize, "{total}");
+        // Stopped after the first of four sentences: no more arrive.
+        let stopped = read(&mut engine, "One. Two. Three. Four.", &voice, 1).unwrap();
+        assert_eq!(stopped.len(), 1, "{stopped:?}");
         // The pipe stays in step for the next request.
-        let second = ask_to_speak(&mut engine, "Again.", &files[3], 1.0).unwrap();
-        assert!(!second.is_empty() && second.len() < first.len());
+        let again = read(&mut engine, "Again.", &voice, usize::MAX).unwrap();
+        assert_eq!(again.len(), 1);
         // A bad voice is an error, and the program keeps going.
-        assert!(ask_to_speak(&mut engine, "Hi.", &dir.join("nope.bin"), 1.0).is_err());
-        assert!(!ask_to_speak(&mut engine, "Still here.", &files[3], 1.0).unwrap().is_empty());
+        assert!(read(&mut engine, "Hi.", &dir.join("nope.bin"), usize::MAX).is_err());
+        assert_eq!(read(&mut engine, "Still here.", &voice, usize::MAX).unwrap().len(), 1);
     }
 
     #[test]

@@ -15,7 +15,8 @@
 //! with progress, cancelled, or removed again there.
 //!
 //! `POST /v1/audio/speech` reads text aloud (Kokoro), in the shape of
-//! OpenAI's endpoint of the same name, answering with a WAV file.  Its models
+//! OpenAI's endpoint of the same name: a WAV file, or raw PCM streamed a
+//! sentence at a time.  Its models
 //! are listed beside Whisper's with `kind` "speak" (`?kind=` filters), and are
 //! prepared, downloaded and removed by the same routes.
 
@@ -83,8 +84,13 @@ pub struct SpeechRequest {
     pub model: Option<String>,
     /// A voice of that model; its default when left out.
     pub voice: Option<String>,
-    /// 0.5 to 2; 1 when left out.
+    /// 0.25 to 4, as OpenAI takes it; Kokoro reads between 0.5 and 2, so
+    /// it is held to that.  1 when left out.
     pub speed: Option<f32>,
+    /// `wav` (the default): a whole 16-bit mono WAV file at 24 kHz.  `pcm`:
+    /// the same samples raw (16-bit little endian), streamed a sentence at a
+    /// time, so playing can start before the rest is made.
+    pub response_format: Option<String>,
 }
 
 /// A speech model on offer and where it stands on this machine.
@@ -210,23 +216,67 @@ pub async fn create_transcription(
     path = "/v1/audio/speech",
     tag = "audio",
     summary = "Read text aloud",
-    description = "JSON with `input` (plain text) and optionally `model` (kind `speak`), `voice` and `speed`. Answers with a 16-bit mono WAV file at 24 kHz. The model is downloaded first if it isn't here. Runs on this machine.",
+    description = "JSON with `input` (plain text) and optionally `model` (kind `speak`), `voice`, `speed` (0.25 to 4) and `response_format`. `wav` (the default) answers with a 16-bit mono WAV file at 24 kHz; `pcm` streams the same samples raw (16-bit little endian) a sentence at a time, and closing the connection stops the reading. OpenAI's `instructions` is accepted and ignored. The model is downloaded first if it isn't here. Runs on this machine.",
     request_body = SpeechRequest,
-    responses((status = 200, description = "A WAV file", content_type = "audio/wav"), (status = 400, description = "Nothing to read, too long, or no such voice"), (status = 404, description = "No such model"), (status = 500, description = "Server error"), (status = 503, description = "Reading aloud is not available"))
+    responses((status = 200, description = "A WAV file, or raw PCM", content_type = "audio/wav"), (status = 400, description = "Nothing to read, too long, no such voice, or a speed or format not taken"), (status = 404, description = "No such model"), (status = 500, description = "Server error"), (status = 503, description = "Reading aloud is not available"))
 )]
 pub async fn create_speech(Json(request): Json<SpeechRequest>) -> Result<Response, HTTPException> {
-    let samples = run_blocking(move || {
-        speech::synthesize(
+    let speed = request.speed.unwrap_or(1.0);
+    if !(0.25..=4.0).contains(&speed) {
+        return Err(HTTPException::new(400, "speed must be between 0.25 and 4."));
+    }
+    match request.response_format.as_deref().map(str::trim).unwrap_or("wav") {
+        "" | "wav" => {
+            let samples = run_blocking(move || {
+                speech::synthesize(&request.input, request.model.as_deref(), request.voice.as_deref(), speed)
+            })
+            .await?
+            .map_err(failure)?;
+            let wav = speech::encode_wav(&samples, speech::VOICE_SAMPLE_RATE);
+            Ok(([(header::CONTENT_TYPE, "audio/wav")], wav).into_response())
+        }
+        "pcm" => stream_pcm(request, speed).await,
+        _ => Err(HTTPException::new(400, "Supported formats: wav, pcm.")),
+    }
+}
+
+/// The reading as raw PCM, each sentence sent as soon as it is made.  A
+/// failure before the first is answered as an error; one after it ends the
+/// stream.  When the client goes, the next sentence finds no one to send to,
+/// and the reading stops there.
+async fn stream_pcm(request: SpeechRequest, speed: f32) -> Result<Response, HTTPException> {
+    let (sender, mut chunks) = tokio::sync::mpsc::channel::<Result<bytes::Bytes, SpeechError>>(16);
+    tokio::task::spawn_blocking(move || {
+        let outcome = speech::synthesize_each(
             &request.input,
             request.model.as_deref(),
             request.voice.as_deref(),
-            request.speed.unwrap_or(1.0),
-        )
-    })
-    .await?
-    .map_err(failure)?;
-    let wav = speech::encode_wav(&samples, speech::VOICE_SAMPLE_RATE);
-    Ok(([(header::CONTENT_TYPE, "audio/wav")], wav).into_response())
+            speed,
+            &mut |samples| sender.blocking_send(Ok(speech::encode_pcm16(samples).into())).is_ok(),
+        );
+        if let Err(e) = outcome {
+            let _ = sender.blocking_send(Err(e));
+        }
+    });
+    let first = match chunks.recv().await {
+        Some(Ok(first)) => first,
+        Some(Err(e)) => return Err(failure(e)),
+        None => return Err(HTTPException::new(500, "The reply could not be read aloud.")),
+    };
+    let body = async_stream::stream! {
+        yield Ok::<_, SpeechError>(first);
+        while let Some(chunk) = chunks.recv().await {
+            if let Err(e) = &chunk {
+                tracing::error!(target: LOGGER, "{e}");
+            }
+            let failed = chunk.is_err();
+            yield chunk;
+            if failed {
+                break;
+            }
+        }
+    };
+    Ok(([(header::CONTENT_TYPE, "audio/pcm")], axum::body::Body::from_stream(body)).into_response())
 }
 
 /// `GET /v1/audio/status` — whether speech can be transcribed here.
