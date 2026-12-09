@@ -163,7 +163,7 @@ impl BaseLLM for FakeLlm {
             Ok(text) => text,
             Err(e) => format!("Error generating response: {e}"),
         };
-        Box::new(std::iter::once(GenerationChunk { text }))
+        Box::new(std::iter::once(GenerationChunk::text(text)))
     }
     fn invoke(&self, prompt: &str, _max_tokens: Option<usize>, _thinking: Option<bool>) -> String {
         // A mock's `invoke` returns its value verbatim.

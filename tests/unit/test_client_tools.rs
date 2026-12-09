@@ -17,6 +17,7 @@ use smartloop::api::routers::chat::{
     DRAWING_ROUNDS, MAX_FRAMEWORK_TOOL_ROUNDS,
 };
 use smartloop::model::spec::MODEL_SPECS;
+use smartloop::llms::base_llm::{GenerationChunk, LlmUsage};
 
 use crate::shared::api_chat::{chunk, FakeChatService};
 
@@ -758,4 +759,127 @@ fn test_a_turn_routed_to_the_answer_tier_is_answered_there_without_context() {
     assert_eq!(routed_response_tier(&None, false, Some(ANSWER_TIER)), Some(ANSWER_TIER));
     assert_eq!(routed_response_tier(&None, false, None), None);
     assert_eq!(routed_response_tier(&Some("found".to_string()), false, None), Some(ANSWER_TIER));
+}
+
+// ------------------------------------------------------------ usage frame
+
+/// What each fake model call reports using.
+fn call_usage() -> LlmUsage {
+    LlmUsage {
+        model: "ct-cloud".into(),
+        prompt_tokens: 100,
+        completion_tokens: 20,
+        cache_read_tokens: 60,
+        cache_creation_tokens: 5,
+    }
+}
+
+/// [`rounds`], with every model call ending on [`call_usage`].
+fn rounds_with_usage(replies: &[&str]) -> Arc<FakeChatService> {
+    publish_models();
+    let calls: Arc<Mutex<usize>> = Arc::default();
+    let replies: Vec<String> = replies.iter().map(|r| r.to_string()).collect();
+    let svc = Arc::new(FakeChatService::with_stream(move |_prompt, _| {
+        let mut calls = calls.lock();
+        let reply = replies[(*calls).min(replies.len() - 1)].clone();
+        *calls += 1;
+        let last = GenerationChunk { text: String::new(), usage: Some(call_usage()) };
+        Box::new(vec![Ok(chunk(&reply)), Ok(last)].into_iter())
+    }));
+    *svc.device.label.lock() = Some("ct-cloud".to_string());
+    *svc.device.native_tools.lock() = true;
+    *svc.framework_tools.lock() = web_tools::definitions();
+    svc
+}
+
+/// The turn's `chat.usage` frames, and where the first sits among `events`.
+fn usage_frames(events: &[Value]) -> Vec<(usize, &Value)> {
+    events.iter().enumerate().filter(|(_, e)| e["object"] == "chat.usage").collect()
+}
+
+/// Where the finishing chunk sits among `events`.
+fn finish_at(events: &[Value]) -> usize {
+    events.iter().position(|e| e.pointer("/choices/0/finish_reason").is_some_and(Value::is_string)).unwrap()
+}
+
+#[tokio::test]
+#[serial]
+async fn test_a_turn_ending_in_client_calls_reports_its_usage_first() {
+    let svc = rounds_with_usage(&[
+        "Let me look.\n<tool_call>{\"name\": \"bash\", \"arguments\": {\"command\": \"ls\"}}</tool_call>",
+    ]);
+    let events = run(first_turn(), &svc).await;
+
+    assert_eq!(finish(&events).as_deref(), Some("tool_calls"));
+    let frames = usage_frames(&events);
+    assert_eq!(frames.len(), 1);
+    let (at, frame) = frames[0];
+    assert!(at < finish_at(&events), "sent before the finish a client stops reading at");
+    assert_eq!(frame["model"], "ct-cloud");
+    assert_eq!(frame["prompt_tokens"], 100);
+    assert_eq!(frame["completion_tokens"], 20);
+    assert_eq!(frame["total_tokens"], 120);
+    assert_eq!(frame["cache_read_tokens"], 60);
+    assert_eq!(frame["cache_creation_tokens"], 5);
+    assert_eq!(frame["max_context_tokens"], 4096);
+}
+
+#[tokio::test]
+#[serial]
+async fn test_a_turn_sums_usage_over_the_frameworks_rounds() {
+    let svc = rounds_with_usage(&[SEARCH_CALL, "The 2024 edition is stable."]);
+    let events = run(first_turn(), &svc).await;
+
+    assert_eq!(finish(&events).as_deref(), Some("stop"));
+    let frames = usage_frames(&events);
+    assert_eq!(frames.len(), 1, "one frame for the turn");
+    let (at, frame) = frames[0];
+    assert!(at < finish_at(&events));
+    assert_eq!(frame["prompt_tokens"], 200, "both model calls counted");
+    assert_eq!(frame["completion_tokens"], 40);
+    assert_eq!(frame["cache_read_tokens"], 120);
+}
+
+#[tokio::test]
+#[serial]
+async fn test_a_turn_that_fails_still_reports_what_it_used() {
+    publish_models();
+    let calls: Arc<Mutex<usize>> = Arc::default();
+    let svc = Arc::new(FakeChatService::with_stream(move |_prompt, _| {
+        let mut calls = calls.lock();
+        *calls += 1;
+        if *calls > 1 {
+            return Box::new(vec![Err(anyhow::anyhow!("The model stopped answering."))].into_iter());
+        }
+        let last = GenerationChunk { text: String::new(), usage: Some(call_usage()) };
+        Box::new(vec![Ok(chunk(SEARCH_CALL)), Ok(last)].into_iter())
+    }));
+    *svc.device.label.lock() = Some("ct-cloud".to_string());
+    *svc.device.native_tools.lock() = true;
+    *svc.framework_tools.lock() = web_tools::definitions();
+
+    let events = run(first_turn(), &svc).await;
+
+    assert!(statuses(&events).iter().any(|m| m.contains("stopped answering")));
+    let frames = usage_frames(&events);
+    assert_eq!(frames.len(), 1, "the round that ran is reported");
+    let (at, frame) = frames[0];
+    assert!(at < finish_at(&events));
+    assert_eq!(frame["prompt_tokens"], 100);
+    assert_eq!(frame["completion_tokens"], 20);
+}
+
+#[tokio::test]
+#[serial]
+async fn test_a_turn_whose_model_reports_no_usage_is_counted() {
+    let (svc, _) = service("ct-large", true, "There are two entries.");
+    let events = run(second_round(), &svc).await;
+
+    let frames = usage_frames(&events);
+    assert_eq!(frames.len(), 1);
+    let frame = frames[0].1;
+    assert_eq!(frame["prompt_tokens"], 10, "the service's own count");
+    assert_eq!(frame["completion_tokens"], 10);
+    assert_eq!(frame["cache_read_tokens"], 0);
+    assert!(frame["model"].as_str().is_some_and(|m| !m.is_empty()));
 }

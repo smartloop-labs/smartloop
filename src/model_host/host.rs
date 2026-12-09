@@ -30,7 +30,7 @@ use tonic::{Request, Response, Status};
 
 use crate::model_host::client::{
     default_socket_path, has_unix_sockets, mark_device_owner, parse_address,
-    InProcessModelClient, LocalModelService, ModelClient, ModelHostError,
+    InProcessModelClient, LocalModelService, ModelClient, ModelHostError, usage_to_pb,
 };
 use crate::llms::base_llm::{BatchPrompt, CancelEvent};
 use crate::model_host::pb;
@@ -807,13 +807,14 @@ fn serve_stream(
     };
     for item in chunks {
         match item {
-            Ok(text) => {
+            Ok(chunk) => {
                 if sender.is_closed() {
                     // The client hung up mid-answer; nothing left to stream to.
                     cancelled.store(true, Ordering::SeqCst);
                     return;
                 }
-                if sender.blocking_send(Ok(pb::StreamChunk { text })).is_err() {
+                let chunk = pb::StreamChunk { text: chunk.text, usage: chunk.usage.map(usage_to_pb) };
+                if sender.blocking_send(Ok(chunk)).is_err() {
                     cancelled.store(true, Ordering::SeqCst);
                     return;
                 }

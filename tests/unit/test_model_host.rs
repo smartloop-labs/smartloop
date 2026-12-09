@@ -23,11 +23,11 @@ use ndarray::{Array2, s};
 use parking_lot::Mutex;
 use serial_test::serial;
 
-use smartloop::llms::base_llm::{CancelEvent, GenerationChunk};
+use smartloop::llms::base_llm::{CancelEvent, GenerationChunk, LlmUsage};
 use smartloop::model_host::client::{
     get_model_client, grpc_target, default_socket_path, parse_address, set_device_owner,
     set_global_encode_hook, set_has_unix_sockets, EncodeHook, InProcessModelClient,
-    LocalModelService, ModelClient, ModelHostError, RemoteModelClient, TextStream,
+    LocalModelService, ModelClient, ModelHostError, RemoteModelClient, ChunkStream,
     HAS_UNIX_SOCKETS,
 };
 use smartloop::model_host::host::{unlink_stale_socket, ModelHost, ModelHostServicer};
@@ -56,6 +56,8 @@ type RefreshFn = Box<dyn Fn(Option<&str>) -> anyhow::Result<bool> + Send + Sync>
 struct FakeDevice {
     calls: Mutex<Vec<Call>>,
     chunks: Mutex<Vec<String>>,
+    /// Sent on a last chunk after the text, when set.
+    usage: Mutex<Option<LlmUsage>>,
     chunk_delay: Mutex<Duration>,
     fail_with: Mutex<Option<String>>,
     loaded: AtomicBool,
@@ -74,6 +76,7 @@ impl FakeDevice {
         Arc::new(Self {
             calls: Mutex::new(Vec::new()),
             chunks: Mutex::new(vec!["Hello".into(), ", ".into(), "world".into()]),
+            usage: Mutex::new(None),
             chunk_delay: Mutex::new(Duration::ZERO),
             fail_with: Mutex::new(None),
             loaded: AtomicBool::new(true),
@@ -106,15 +109,18 @@ impl FakeDevice {
 struct FakeStream {
     device: Arc<FakeDevice>,
     chunks: std::vec::IntoIter<String>,
+    usage: Option<LlmUsage>,
     cancelled: Option<CancelEvent>,
     delay: Duration,
 }
 
 impl Iterator for FakeStream {
-    type Item = anyhow::Result<String>;
+    type Item = anyhow::Result<GenerationChunk>;
 
     fn next(&mut self) -> Option<Self::Item> {
-        let chunk = self.chunks.next()?;
+        let Some(text) = self.chunks.next() else {
+            return self.usage.take().map(|usage| Ok(GenerationChunk { text: String::new(), usage: Some(usage) }));
+        };
         if self.cancelled.as_ref().is_some_and(|c| c.load(Ordering::SeqCst)) {
             return None;
         }
@@ -122,7 +128,7 @@ impl Iterator for FakeStream {
             std::thread::sleep(self.delay);
         }
         self.device.yielded.fetch_add(1, Ordering::SeqCst);
-        Some(Ok(chunk))
+        Some(Ok(GenerationChunk::text(text)))
     }
 }
 
@@ -165,7 +171,7 @@ impl ModelClient for Device {
         capability: Option<&str>,
         cancelled: Option<CancelEvent>,
         _thinking: Option<bool>,
-    ) -> anyhow::Result<TextStream<'a>> {
+    ) -> anyhow::Result<ChunkStream<'a>> {
         self.calls.lock().push(Call::Stream(
             prompt.to_string(),
             model_name.map(str::to_string),
@@ -177,6 +183,7 @@ impl ModelClient for Device {
         Ok(Box::new(FakeStream {
             device: self.0.clone(),
             chunks: self.chunks.lock().clone().into_iter(),
+            usage: self.usage.lock().clone(),
             cancelled,
             delay: *self.chunk_delay.lock(),
         }))
@@ -319,8 +326,8 @@ fn path_str(path: &Path) -> String {
     path.to_string_lossy().into_owned()
 }
 
-fn collect(stream: anyhow::Result<TextStream<'_>>) -> anyhow::Result<Vec<String>> {
-    stream?.collect()
+fn collect(stream: anyhow::Result<ChunkStream<'_>>) -> anyhow::Result<Vec<String>> {
+    stream?.map(|chunk| chunk.map(|c| c.text)).collect()
 }
 
 fn set_env(key: &str, value: &str) {
@@ -511,8 +518,8 @@ impl LocalModelService for FakeService {
         ));
         Ok(Box::new(
             vec![
-                Ok(GenerationChunk { text: "a".into() }),
-                Ok(GenerationChunk { text: "b".into() }),
+                Ok(GenerationChunk::text("a")),
+                Ok(GenerationChunk::text("b")),
             ]
             .into_iter(),
         ))
@@ -626,6 +633,27 @@ fn test_stream() {
         collect(hosted.client.stream("tell me", None, None, None, None)).unwrap(),
         vec!["Hello", ", ", "world"]
     );
+}
+
+#[test]
+#[serial]
+fn test_stream_usage_crosses_the_host() {
+    let hosted = Hosted::new();
+    let usage = LlmUsage {
+        model: "gemma-4b".into(),
+        prompt_tokens: 120,
+        completion_tokens: 3,
+        cache_read_tokens: 100,
+        cache_creation_tokens: 0,
+    };
+    *hosted.device.usage.lock() = Some(usage.clone());
+
+    let chunks: Vec<GenerationChunk> =
+        hosted.client.stream("tell me", None, None, None, None).unwrap().map(Result::unwrap).collect();
+
+    assert_eq!(chunks.iter().map(|c| c.text.as_str()).collect::<String>(), "Hello, world");
+    assert_eq!(chunks.last().unwrap().usage, Some(usage));
+    assert!(chunks[..chunks.len() - 1].iter().all(|c| c.usage.is_none()));
 }
 
 #[test]
@@ -820,7 +848,7 @@ fn test_a_cancelled_stream_stops_early() {
 
     let mut received = Vec::new();
     for text in hosted.client.stream("long answer", None, None, Some(cancelled.clone()), None).unwrap() {
-        received.push(text.unwrap());
+        received.push(text.unwrap().text);
         if received.len() == 3 {
             cancelled.store(true, Ordering::SeqCst);
         }

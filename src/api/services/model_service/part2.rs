@@ -713,7 +713,7 @@ impl Iterator for CompletionStream<'_> {
                         self.finish();
                         return None;
                     }
-                    if self.phase == StreamPhase::Primary {
+                    if self.phase == StreamPhase::Primary && !chunk.text.is_empty() {
                         self.emitted += 1;
                     }
                     return Some(Ok(chunk));

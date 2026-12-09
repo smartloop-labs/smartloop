@@ -9,7 +9,7 @@ use serial_test::serial;
 use wiremock::matchers::{header, method, path};
 use wiremock::{Mock, MockServer, Request, ResponseTemplate};
 
-use smartloop::llms::base_llm::{BaseLLM, CallOptions};
+use smartloop::llms::base_llm::{BaseLLM, CallOptions, GenerationChunk, LlmUsage};
 use smartloop::llms::cloud_llm::{describe_failure, CloudLLM, DEFAULT_ANSWER_TOKENS, DEFAULT_CONTEXT_LENGTH, DEFAULT_REASONING_BUDGET_TOKENS};
 use smartloop::llms::cloud_session;
 use smartloop::platform::client::{AuthHeadersFn, Headers};
@@ -131,6 +131,59 @@ async fn test_streams_the_answer_from_the_provider() {
     assert_eq!(
         sent["messages"],
         json!([{"role": "system", "content": "Be brief."}, {"role": "user", "content": "hi"}])
+    );
+}
+
+#[tokio::test]
+#[serial]
+async fn test_the_last_chunk_carries_token_usage_under_the_catalog_name() {
+    let server = MockServer::start().await;
+    cloud_session::clear();
+    // The provider knows the model by its own id; that id stays here.
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/session"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "base_url": server.uri(),
+            "key": SESSION_KEY,
+            "expires_at": (chrono::Utc::now() + chrono::Duration::minutes(30)).to_rfc3339(),
+            "models": [{"name": "kimi-k2", "provider_model": "moonshotai/kimi-k2"}],
+        })))
+        .with_priority(1)
+        .mount(&server)
+        .await;
+    let usage = json!({
+        "prompt_tokens": 900,
+        "completion_tokens": 12,
+        "prompt_tokens_details": {"cached_tokens": 800, "cache_write_tokens": 64},
+        "cost": 0.0031,
+    });
+    Mock::given(method("POST"))
+        .and(path("/chat/completions"))
+        .respond_with(
+            ResponseTemplate::new(200).insert_header("content-type", "text/event-stream").set_body_string(sse(&[
+                json!({"model": "moonshotai/kimi-k2", "choices": [{"index": 0, "delta": {"content": "Hi"}}]}),
+                json!({"model": "moonshotai/kimi-k2", "choices": [], "usage": usage}),
+            ])),
+        )
+        .mount(&server)
+        .await;
+    let _env = EnvGuard::set("SLP_API_BASE", server.uri());
+    let llm = Arc::new(CloudLLM::with_hooks("p1", "kimi-k2", &server.uri(), Some(8192), Some(bearer("t")), Some(Arc::new(|| false))));
+
+    let chunks: Vec<GenerationChunk> =
+        tokio::task::spawn_blocking(move || llm.stream(PROMPT, CallOptions::default()).collect()).await.unwrap();
+
+    assert_eq!(chunks.iter().map(|c| c.text.as_str()).collect::<String>(), "Hi");
+    let reported = chunks.last().unwrap().usage.clone().expect("usage on the last chunk");
+    assert_eq!(
+        reported,
+        LlmUsage {
+            model: "kimi-k2".into(),
+            prompt_tokens: 900,
+            completion_tokens: 12,
+            cache_read_tokens: 800,
+            cache_creation_tokens: 64,
+        }
     );
 }
 

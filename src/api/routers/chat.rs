@@ -47,9 +47,9 @@ use crate::api::services::model_service::MIN_BEST_DISTANCE;
 use crate::config::app_settings::AppSettings;
 use crate::constants::{display_model_name, resolve_current_date, OPENING_TOKENS, SYSTEM_PROMPT};
 use crate::db::embeddings;
-use crate::llms::base_llm::CancelEvent;
+use crate::llms::base_llm::{CancelEvent, GenerationChunk, LlmUsage};
 use crate::llms::tool_calls::{call_lead, call_markers, call_start, parse_tool_calls, strip_tool_calls, with_tools_and_messages};
-use crate::model_host::client::{ModelClient, ModelHostError, TextStream};
+use crate::model_host::client::{ModelClient, ModelHostError, ChunkStream};
 use crate::tasks::IndexerTask;
 use crate::types::ANSWER_TIER;
 use crate::utils::timing;
@@ -579,7 +579,7 @@ impl ModelClient for UnavailableModelClient {
         _capability: Option<&str>,
         _cancelled: Option<CancelEvent>,
         _thinking: Option<bool>,
-    ) -> anyhow::Result<TextStream<'a>> {
+    ) -> anyhow::Result<ChunkStream<'a>> {
         self.err()
     }
     fn encode_texts(
@@ -664,6 +664,36 @@ impl IntoResponse for HttpException {
 pub fn status_event(step: &str, status: &str, message: &str) -> String {
     try_status_event(step, status, message)
         .unwrap_or_else(|| try_status_event(step, "processing", message).unwrap_or_default())
+}
+
+/// A turn's usage: what its model calls reported, or a count of its prompt
+/// and reply when none did.  `model` names the turn's model when no call did.
+fn turn_usage(svc: &dyn ChatService, reported: Option<LlmUsage>, model: &str, prompt: &str, reply: &str) -> LlmUsage {
+    let mut usage = reported.unwrap_or_else(|| LlmUsage {
+        prompt_tokens: svc.count_tokens(prompt) as u64,
+        completion_tokens: svc.count_tokens(reply) as u64,
+        ..Default::default()
+    });
+    if usage.model.is_empty() {
+        usage.model = model.to_string();
+    }
+    usage
+}
+
+/// The `chat.usage` frame: the turn's tokens summed over its model calls,
+/// the model that answered (its catalog name), and the context window.
+fn usage_frame(usage: &LlmUsage, max_context_tokens: usize) -> String {
+    let payload = py_json_dumps(&json!({
+        "object": "chat.usage",
+        "model": usage.model,
+        "prompt_tokens": usage.prompt_tokens,
+        "completion_tokens": usage.completion_tokens,
+        "total_tokens": usage.prompt_tokens + usage.completion_tokens,
+        "cache_read_tokens": usage.cache_read_tokens,
+        "cache_creation_tokens": usage.cache_creation_tokens,
+        "max_context_tokens": max_context_tokens,
+    }));
+    format!("data: {payload}\n\n")
 }
 
 /// [`status_event`] that refuses a status outside the schema (pydantic would
@@ -2772,6 +2802,8 @@ pub fn is_degenerate(text: &str) -> bool {
 enum QueueItem {
     /// A piece of the answer.
     Text(String),
+    /// What a model call used.
+    Usage(LlmUsage),
     /// Generation failed with this message.
     Error(String),
     /// The stream is complete.
@@ -2857,7 +2889,11 @@ impl Producer {
             Some(false),
         )?;
         for item in stream {
-            let text = item?;
+            let chunk = item?;
+            if let Some(usage) = chunk.usage {
+                self.put(QueueItem::Usage(usage));
+            }
+            let text = chunk.text;
             if self.is_cancelled() {
                 break;
             }
@@ -3827,6 +3863,8 @@ fn stream_chunks_inner(
                 // The text sent so far, to part one round's from the next.
                 let mut sent = String::new();
                 let mut framework_rounds = 0usize;
+                // What the turn's model calls used, summed over its rounds.
+                let mut turn_total = LlmUsage::default();
                 // What the framework's tools found this turn (the documents a
                 // search returned): checked against the answer with the rest.
                 let mut tool_citations: Vec<CitationDict> = Vec::new();
@@ -3888,7 +3926,7 @@ fn stream_chunks_inner(
                     // written, and the calls it made come once it's done.  The
                     // stream isn't Send, so it is drained on its own thread and
                     // handed over a channel.
-                    let (text_tx, mut text_rx) = unbounded_channel::<Result<String, String>>();
+                    let (text_tx, mut text_rx) = unbounded_channel::<Result<GenerationChunk, String>>();
                     let cancel = cancelled.clone();
                     let client_tools_timer = timing::timer("chat.client_tools");
                     let worker = tokio::task::spawn_blocking(bind(move || {
@@ -3897,7 +3935,7 @@ fn stream_chunks_inner(
                             Ok(stream) => {
                                 for item in stream {
                                     let sent = match item {
-                                        Ok(text) => text_tx.send(Ok(text)),
+                                        Ok(chunk) => text_tx.send(Ok(chunk)),
                                         Err(e) => {
                                             let _ = text_tx.send(Err(e.to_string()));
                                             break;
@@ -3916,6 +3954,7 @@ fn stream_chunks_inner(
                     let mut reply = String::new();
                     let mut shown = 0usize;
                     let mut failure: Option<String> = None;
+                    let mut round_usage: Option<LlmUsage> = None;
                     // A later round's text starts its own paragraph.
                     let mut parted = said.is_empty();
                     loop {
@@ -3931,7 +3970,14 @@ fn stream_chunks_inner(
                                 failure = Some(e);
                                 break;
                             }
-                            Ok(Some(Ok(text))) => {
+                            Ok(Some(Ok(chunk))) => {
+                                if let Some(usage) = &chunk.usage {
+                                    round_usage.get_or_insert_with(LlmUsage::default).add(usage);
+                                }
+                                let text = chunk.text;
+                                if text.is_empty() {
+                                    continue;
+                                }
                                 if reply.is_empty() {
                                     timing::mark("first_token");
                                 }
@@ -3982,6 +4028,14 @@ fn stream_chunks_inner(
                     if let Some(error) = failure {
                         tracing::error!(target: LOG_TARGET, "[tools] tools turn failed: {error}");
                         yield status_event("streaming", "error", &error);
+                        // What the turn's calls used before it failed is still
+                        // reported: the tokens were spent all the same.
+                        if let Some(usage) = round_usage.take() {
+                            turn_total.add(&usage);
+                        }
+                        if turn_total.prompt_tokens + turn_total.completion_tokens > 0 {
+                            yield usage_frame(&turn_total, svc.get_max_context_tokens());
+                        }
                         yield chunk_frame(&stream_model, content_delta(error), Some("stop"));
                         break;
                     }
@@ -4017,9 +4071,14 @@ fn stream_chunks_inner(
                         }
                         said.push_str(&text);
                     }
-                    let prompt_tokens = svc.count_tokens(&prompt);
-                    let completion_tokens = svc.count_tokens(&reply);
-                    svc.push_token_usage(project_id.as_deref(), &request.model, prompt_tokens, completion_tokens);
+                    let usage = turn_usage(svc.as_ref(), round_usage.take(), &stream_model, &prompt, &reply);
+                    svc.push_token_usage(
+                        project_id.as_deref(),
+                        &request.model,
+                        usage.prompt_tokens as usize,
+                        usage.completion_tokens as usize,
+                    );
+                    turn_total.add(&usage);
 
                     // The framework's calls are run here; the client's go back
                     // to it.  A reply that makes both runs the framework's
@@ -4050,6 +4109,7 @@ fn stream_chunks_inner(
                                 DeltaContent { tool_calls: Some(theirs), ..Default::default() },
                                 None,
                             );
+                            yield usage_frame(&turn_total, svc.get_max_context_tokens());
                             yield chunk_frame(&stream_model, DeltaContent::default(), Some("tool_calls"));
                             break;
                         }
@@ -4103,17 +4163,8 @@ fn stream_chunks_inner(
                         {
                             svc.append_to_session(session_id, "assistant", &said, verified.as_deref(), Some(&message_id));
                         }
+                        yield usage_frame(&turn_total, svc.get_max_context_tokens());
                         if client_tools.is_none() {
-                            if !said.is_empty() {
-                                let usage_payload = py_json_dumps(&json!({
-                                    "object": "chat.usage",
-                                    "prompt_tokens": prompt_tokens,
-                                    "completion_tokens": completion_tokens,
-                                    "total_tokens": prompt_tokens + completion_tokens,
-                                    "max_context_tokens": svc.get_max_context_tokens(),
-                                }));
-                                yield format!("data: {usage_payload}\n\n");
-                            }
                             let cited = verified.as_deref().map(citation_models).filter(|models| !models.is_empty());
                             if let Some(cited) = cited {
                                 let payload = py_json_dumps(&json!({"object": "chat.citations", "citations": cited}));
@@ -4310,6 +4361,8 @@ fn stream_chunks_inner(
         let stream_names: Vec<String> = client_tools.iter().flatten().map(|t| web_tools::tool_name(t).to_string()).collect();
         let mut streamed = String::new();
         let mut shown = 0usize;
+        // What the answer's model calls used, summed.
+        let mut reported: Option<LlmUsage> = None;
         loop {
             let item = if stall_timeout > 0.0 {
                 match tokio::time::timeout(
@@ -4378,6 +4431,9 @@ fn stream_chunks_inner(
                     );
                     break;
                 }
+                Some(QueueItem::Usage(usage)) => {
+                    reported.get_or_insert_with(LlmUsage::default).add(&usage);
+                }
                 Some(QueueItem::Text(text)) => {
                     if fin.parts.is_empty() {
                         timing::mark("first_token");
@@ -4444,29 +4500,15 @@ fn stream_chunks_inner(
         let full_response = fin.parts.concat();
         let verified_citations = fin.verified.clone();
 
-        // Compute and emit usage info after streaming
         if !fin.parts.is_empty() {
-            let prompt_tokens = svc.count_tokens(&prompt);
-            let completion_tokens = svc.count_tokens(&full_response);
-            let max_context = svc.get_max_context_tokens();
-            let total_tokens = prompt_tokens + completion_tokens;
-
+            let usage = turn_usage(svc.as_ref(), reported.take(), &stream_model, &prompt, &full_response);
             svc.push_token_usage(
                 project_id.as_deref(),
                 &request.model,
-                prompt_tokens,
-                completion_tokens,
+                usage.prompt_tokens as usize,
+                usage.completion_tokens as usize,
             );
-
-            // Emit usage info so the TUI can display context utilisation
-            let usage_payload = py_json_dumps(&json!({
-                "object": "chat.usage",
-                "prompt_tokens": prompt_tokens,
-                "completion_tokens": completion_tokens,
-                "total_tokens": total_tokens,
-                "max_context_tokens": max_context,
-            }));
-            yield format!("data: {usage_payload}\n\n");
+            yield usage_frame(&usage, svc.get_max_context_tokens());
         }
 
         // Credit only the sources the answer actually used, since passing the

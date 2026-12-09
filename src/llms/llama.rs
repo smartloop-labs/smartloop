@@ -1048,6 +1048,8 @@ struct TokenGen {
     sampler: LlamaSampler,
     /// Tokens to evaluate before the next sample.
     pending: Vec<LlamaToken>,
+    /// Prompt tokens the KV cache already held, so were not evaluated.
+    cached: usize,
 }
 
 impl TokenGen {
@@ -1092,7 +1094,8 @@ impl TokenGen {
             llama.reset(engine);
         }
 
-        Self { sampler, pending: tokens }
+        let cached = prompt.len() - tokens.len();
+        Self { sampler, pending: tokens, cached }
     }
 
     /// Evaluate what is pending and sample the next token.
@@ -1292,16 +1295,28 @@ impl CompletionRun<'_> {
             let chunk = self.text_chunk(decode_utf8_ignore(&piece), None);
             self.pending.push_back(chunk);
         }
-        let last = self.text_chunk(String::new(), Some(self.finish_reason));
+        let mut last = self.text_chunk(String::new(), Some(self.finish_reason));
+        last["usage"] = self.usage();
         self.pending.push_back(last);
+    }
+
+    /// The run's token counts in the OpenAI `usage` shape, with the prompt
+    /// tokens the KV cache supplied as `prompt_tokens_details.cached_tokens`.
+    fn usage(&self) -> Value {
+        let prompt_tokens = self.prompt_tokens.len();
+        let completion_tokens = self.completion_tokens.len();
+        json!({
+            "prompt_tokens": prompt_tokens,
+            "completion_tokens": completion_tokens,
+            "total_tokens": prompt_tokens + completion_tokens,
+            "prompt_tokens_details": {"cached_tokens": self.token_gen.cached},
+        })
     }
 
     /// Run a non-streamed completion and build the chat-completion response.
     fn run_to_completion(mut self) -> anyhow::Result<Value> {
         while self.step()? {}
         let text = decode_utf8_ignore(&self.text);
-        let prompt_tokens = self.prompt_tokens.len();
-        let completion_tokens = self.completion_tokens.len();
         Ok(json!({
             "id": format!("chat{}", self.id),
             "object": "chat.completion",
@@ -1313,11 +1328,7 @@ impl CompletionRun<'_> {
                 "logprobs": Value::Null,
                 "finish_reason": self.finish_reason,
             }],
-            "usage": {
-                "prompt_tokens": prompt_tokens,
-                "completion_tokens": completion_tokens,
-                "total_tokens": prompt_tokens + completion_tokens,
-            },
+            "usage": self.usage(),
         }))
     }
 
@@ -1389,7 +1400,7 @@ impl Iterator for ChatChunks<'_> {
             }));
         }
         let delta = if finish_reason.is_null() { json!({"content": choice["text"].clone()}) } else { json!({}) };
-        self.queued.push_back(json!({
+        let mut out = json!({
             "id": id,
             "model": model,
             "created": created,
@@ -1400,7 +1411,11 @@ impl Iterator for ChatChunks<'_> {
                 "logprobs": Value::Null,
                 "finish_reason": finish_reason,
             }],
-        }));
+        });
+        if let Some(usage) = chunk.get("usage") {
+            out["usage"] = usage.clone();
+        }
+        self.queued.push_back(out);
         self.queued.pop_front()
     }
 }

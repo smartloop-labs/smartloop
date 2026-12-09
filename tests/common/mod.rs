@@ -1875,7 +1875,7 @@ pub mod explorer_fixtures {
         }
         fn stream<'a>(&'a self, prompt: &str, _options: CallOptions) -> GenerationStream<'a> {
             self.prompts.lock().push(prompt.to_string());
-            Box::new(std::iter::once(GenerationChunk { text: self.reply.clone() }))
+            Box::new(std::iter::once(GenerationChunk::text(self.reply.clone())))
         }
         fn invoke(&self, prompt: &str, _max_tokens: Option<usize>, _thinking: Option<bool>) -> String {
             self.prompts.lock().push(prompt.to_string());
@@ -2136,7 +2136,7 @@ pub mod agents_mcp_args {
         }
         fn stream<'a>(&'a self, prompt: &str, _options: CallOptions) -> GenerationStream<'a> {
             let text = self.invoke(prompt, None, None);
-            Box::new(std::iter::once(smartloop::llms::base_llm::GenerationChunk { text }))
+            Box::new(std::iter::once(smartloop::llms::base_llm::GenerationChunk::text(text)))
         }
         fn invoke(&self, prompt: &str, _max_tokens: Option<usize>, _thinking: Option<bool>) -> String {
             self.prompts.lock().push(prompt.to_string());
@@ -2304,7 +2304,7 @@ pub mod agents_mcp_agent {
 
         fn stream<'a>(&'a self, prompt: &str, options: CallOptions) -> GenerationStream<'a> {
             let text = self.invoke(prompt, options.max_tokens, options.thinking);
-            Box::new(std::iter::once(GenerationChunk { text }))
+            Box::new(std::iter::once(GenerationChunk::text(text)))
         }
 
         fn invoke(&self, prompt: &str, max_tokens: Option<usize>, thinking: Option<bool>) -> String {
@@ -2407,7 +2407,7 @@ pub mod orch_exec {
         }
         fn stream<'a>(&'a self, prompt: &str, _options: CallOptions) -> GenerationStream<'a> {
             self.prompts.lock().push(prompt.to_string());
-            Box::new(std::iter::once(GenerationChunk { text: self.reply.clone() }))
+            Box::new(std::iter::once(GenerationChunk::text(self.reply.clone())))
         }
         fn invoke(&self, prompt: &str, _max_tokens: Option<usize>, _thinking: Option<bool>) -> String {
             self.prompts.lock().push(prompt.to_string());
@@ -2569,7 +2569,7 @@ pub mod orch_steps {
 
         fn stream<'a>(&'a self, prompt: &str, options: CallOptions) -> GenerationStream<'a> {
             let text = self.invoke(prompt, options.max_tokens, options.thinking);
-            Box::new(std::iter::once(GenerationChunk { text }))
+            Box::new(std::iter::once(GenerationChunk::text(text)))
         }
 
         fn invoke(&self, prompt: &str, max_tokens: Option<usize>, _thinking: Option<bool>) -> String {
@@ -2754,7 +2754,7 @@ pub mod api_chat {
 
     /// `GenerationChunk(text=...)`.
     pub fn chunk(text: &str) -> GenerationChunk {
-        GenerationChunk { text: text.to_string() }
+        GenerationChunk::text(text.to_string())
     }
 
     /// The chunks a fake `stream_completion` produces.
@@ -3685,7 +3685,7 @@ pub mod model_service_b {
                 panic!("{} ran out of device memory", self.name);
             }
             let chunks: Vec<GenerationChunk> =
-                self.stream_chunks.read().iter().map(|t| GenerationChunk { text: t.clone() }).collect();
+                self.stream_chunks.read().iter().map(|t| GenerationChunk::text(t.clone())).collect();
             Box::new(chunks.into_iter())
         }
 

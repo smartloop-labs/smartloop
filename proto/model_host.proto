@@ -102,8 +102,19 @@ message StreamRequest {
   bool local_only = 6;
 }
 
+// A streamed generation's text; its last chunk carries the call's usage.
 message StreamChunk {
   string text = 1;
+  optional Usage usage = 2;
+}
+
+// What one model call used.  Token counts and the model's catalog name only.
+message Usage {
+  string model = 1;
+  uint64 prompt_tokens = 2;
+  uint64 completion_tokens = 3;
+  uint64 cache_read_tokens = 4;
+  uint64 cache_creation_tokens = 5;
 }
 
 message EncodeTextsRequest {
