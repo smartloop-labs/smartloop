@@ -151,7 +151,7 @@ pub fn run_tool_loop(
     for turn in 0..MAX_TURNS {
         outcome.turns = turn + 1;
         let prompt = with_tools_and_messages(&tools, &messages);
-        let max_tokens = MCPAgent::budget(llm, &prompt, TURN_MAX_TOKENS);
+        let max_tokens = turn_max_tokens(llm.get_max_tokens());
         let text = llm.invoke(&prompt, Some(max_tokens), Some(true));
 
         if text.starts_with("Error generating response") || text == "No response generated" {
@@ -260,6 +260,20 @@ fn make_call(
     made
 }
 
+/// Output tokens one turn asks for in an `n_ctx`-token window.
+///
+/// Not measured against the turn's prompt: once a few rounds of results
+/// have filled the window, what's left after the prompt is next to nothing,
+/// and a turn asked for that wrote a couple of tokens and stopped.  The model
+/// shortens the conversation's tool results to keep this much room
+/// (`LlamaCpp::fit_conversation`), so the ask stays [`TURN_MAX_TOKENS`],
+/// bounded to a quarter of a small window.
+pub fn turn_max_tokens(n_ctx: usize) -> usize {
+    if n_ctx == 0 {
+        return TURN_MAX_TOKENS;
+    }
+    TURN_MAX_TOKENS.min(n_ctx / 4).max(64)
+}
 
 fn take_chars(s: &str, n: usize) -> String {
     if s.chars().count() <= n {

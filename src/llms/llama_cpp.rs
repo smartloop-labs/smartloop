@@ -90,6 +90,18 @@ pub struct LlamaCpp {
 /// `tools` variable reaches it (the others impose a fixed format).
 const EMBEDDED_TEMPLATE_HANDLERS: [&str; 2] = ["MTMDChatHandler", "Gemma4ChatHandler"];
 
+/// Put where the middle of an over-long prompt or message was cut.
+const TRUNCATION_MARKER: &str = "\n\n...[context truncated to fit]...\n\n";
+
+/// Template tokens counted per message of a tool conversation (role markers).
+const CONVERSATION_TOKENS_PER_MESSAGE: usize = 8;
+
+/// The least of a tool result a fitted conversation keeps.
+const MIN_KEPT_RESULT_TOKENS: usize = 200;
+
+/// The least of a user message a fitted conversation keeps.
+const MIN_KEPT_USER_TOKENS: usize = 512;
+
 impl LlamaCpp {
     /// Overhead reserved for chat-template formatting when sizing prompt/output.
     pub const CTX_OVERHEAD: usize = 64;
@@ -211,12 +223,28 @@ impl LlamaCpp {
             return Ok(prompt.to_string());
         }
 
-        let marker = self.model.tokenize(b"\n\n...[context truncated to fit]...\n\n")?;
-        let keep = budget as i64 - marker.len() as i64;
-        let kept: Vec<LlamaToken> = if keep <= 0 {
-            tokens[..budget].to_vec()
+        let truncated = self.keep_head_and_tail(&tokens, budget)?;
+        tracing::warn!(
+            target: LOG_TARGET,
+            "[llm] prompt {} tok exceeds budget {} (n_ctx={}) — truncated context to fit",
+            tokens.len(),
+            budget,
+            n_ctx
+        );
+        Ok(truncated)
+    }
+
+    /// `tokens` cut to `keep`: the head (2/3) and the tail, with a marker
+    /// between them saying content was elided.
+    fn keep_head_and_tail(&self, tokens: &[LlamaToken], keep: usize) -> anyhow::Result<String> {
+        if tokens.len() <= keep {
+            return Ok(decode_utf8_ignore(&self.model.detokenize(tokens)?));
+        }
+        let marker = self.model.tokenize(TRUNCATION_MARKER.as_bytes())?;
+        let kept: Vec<LlamaToken> = if keep <= marker.len() {
+            tokens[..keep].to_vec()
         } else {
-            let keep = keep as usize;
+            let keep = keep - marker.len();
             let head = keep * 2 / 3;
             let tail = keep - head;
             let mut kept = tokens[..head].to_vec();
@@ -226,15 +254,127 @@ impl LlamaCpp {
             }
             kept
         };
-        let truncated = decode_utf8_ignore(&self.model.detokenize(&kept)?);
-        tracing::warn!(
-            target: LOG_TARGET,
-            "[llm] prompt {} tok exceeds budget {} (n_ctx={}) — truncated context to fit",
-            tokens.len(),
-            budget,
-            n_ctx
-        );
-        Ok(truncated)
+        Ok(decode_utf8_ignore(&self.model.detokenize(&kept)?))
+    }
+
+    /// Estimated prompt tokens of a tool conversation: the tools and the
+    /// messages as the template is handed them, plus a few tokens a message
+    /// for its role markers.
+    fn conversation_tokens(&self, tools: Option<&[Value]>, messages: &[Value]) -> anyhow::Result<usize> {
+        let tools = match tools {
+            Some(tools) if !tools.is_empty() => self.num_tokens(&Value::Array(tools.to_vec()).to_string())?,
+            _ => 0,
+        };
+        let messages_tokens = self.num_tokens(&Value::Array(messages.to_vec()).to_string())?;
+        Ok(tools + messages_tokens + CONVERSATION_TOKENS_PER_MESSAGE * messages.len())
+    }
+
+    /// A tool conversation cut to fit the window with `reserve` tokens of
+    /// output to spare, and its estimated prompt tokens.
+    ///
+    /// The conversation can't be truncated as text (a cut would break its
+    /// JSON), so whole message contents are shortened instead, keeping each
+    /// one's head and tail: tool results of earlier rounds first, oldest
+    /// first, then the user's message (which can carry the flattened history
+    /// and retrieved context), then the latest round's results.  The system
+    /// message, the assistant's calls and the tools are never touched.  Each
+    /// content keeps at least a floor, so ids at the top of a result survive;
+    /// a conversation that still doesn't fit goes as it is, and llama.cpp's
+    /// rejection reaches the caller as before.
+    pub fn fit_conversation(&self, tools: Option<&[Value]>, mut messages: Vec<Value>, reserve: usize) -> (Vec<Value>, usize) {
+        let n_ctx = self.get_max_tokens();
+        let measure = |messages: &[Value]| self.conversation_tokens(tools, messages).unwrap_or(0);
+        let before = measure(&messages);
+        let Some(budget) = n_ctx.checked_sub(reserve + Self::CTX_OVERHEAD).filter(|b| *b > 0) else {
+            return (messages, before);
+        };
+        if before <= budget {
+            return (messages, before);
+        }
+
+        let last_assistant = messages.iter().rposition(|m| m["role"] == "assistant");
+        let role_at = |i: usize, messages: &[Value]| messages[i]["role"].as_str().unwrap_or("").to_string();
+        let mut order: Vec<(usize, usize)> = Vec::new();
+        let earlier_round = |i: usize| last_assistant.is_some_and(|a| i < a);
+        for i in 0..messages.len() {
+            if role_at(i, &messages) == "tool" && earlier_round(i) {
+                order.push((i, MIN_KEPT_RESULT_TOKENS));
+            }
+        }
+        for i in 0..messages.len() {
+            if role_at(i, &messages) == "user" {
+                order.push((i, MIN_KEPT_USER_TOKENS));
+            }
+        }
+        for i in 0..messages.len() {
+            if role_at(i, &messages) == "tool" && !earlier_round(i) {
+                order.push((i, MIN_KEPT_RESULT_TOKENS));
+            }
+        }
+
+        let mut now = before;
+        for (i, floor) in order {
+            if now <= budget {
+                break;
+            }
+            let Some(text) = messages[i]["content"].as_str() else {
+                continue;
+            };
+            let Ok(tokens) = self.model.tokenize(text.as_bytes()) else {
+                continue;
+            };
+            if tokens.len() <= floor {
+                continue;
+            }
+            // The cut is measured as the template is handed it, where the
+            // marker and the text can come out longer than their tokens (JSON
+            // escapes), so it is redone from the whole text until it fits.
+            let original = messages[i]["content"].clone();
+            let mut keep = tokens.len();
+            for _ in 0..4 {
+                if now <= budget || keep <= floor {
+                    break;
+                }
+                keep = keep.saturating_sub(now - budget).max(floor);
+                let Ok(cut) = self.keep_head_and_tail(&tokens, keep) else {
+                    messages[i]["content"] = original.clone();
+                    break;
+                };
+                messages[i]["content"] = Value::String(cut);
+                now = measure(&messages);
+            }
+        }
+
+        if now <= budget {
+            tracing::warn!(
+                target: LOG_TARGET,
+                "[llm] tool conversation {before} tok exceeds budget {budget} (n_ctx={n_ctx}) — shortened to {now} tok"
+            );
+        } else {
+            tracing::warn!(
+                target: LOG_TARGET,
+                "[llm] tool conversation {before} tok exceeds budget {budget} (n_ctx={n_ctx}) and is still {now} tok after shortening"
+            );
+        }
+        (messages, now)
+    }
+
+    /// Output tokens to keep free for a tool conversation: the call's own
+    /// `max_tokens` when it asked for more than the usual reserve, bounded to
+    /// half the window so the conversation always keeps the other half.
+    fn conversation_reserve(&self, options: &CallOptions) -> usize {
+        let asked = options.max_tokens.unwrap_or(0);
+        self.output_reserve(options).max(asked.min(self.get_max_tokens() / 2))
+    }
+
+    /// The fitted conversation and the output budget for a call whose prompt
+    /// carries one: `max_tokens` as asked, or what's left after the fitted
+    /// prompt.
+    fn fitted_conversation(&self, tools: Option<&[Value]>, messages: Vec<Value>, options: &CallOptions) -> (Vec<Value>, usize, usize) {
+        let (messages, prompt_tokens) = self.fit_conversation(tools, messages, self.conversation_reserve(options));
+        let left = self.get_max_tokens().saturating_sub(prompt_tokens + Self::CTX_OVERHEAD).max(1);
+        let available = options.max_tokens.map_or(left, |asked| asked.min(left).max(1));
+        (messages, prompt_tokens, available)
     }
 
     /// `` | 512 prompt, ttft 1.8s, 12.4 tok/s`` for a generation; times are
@@ -377,11 +517,22 @@ impl LlamaCpp {
         // cut a tool definition in half; it is rendered by the chat template.
         let (prompt, tools) = split_tools(prompt);
         let tools = tools.filter(|_| self.supports_native_tools());
-        // A tool conversation is rendered by the template as it is; it is
-        // never truncated, since a cut would break its JSON.
-        let conversation = split_messages(prompt).filter(|_| tools.is_some());
-        let prompt = if conversation.is_some() { prompt.to_string() } else { self.fit_prompt_for(prompt, &options) };
-        let prompt_tokens = self.num_tokens(&prompt)?;
+        // A tool conversation is rendered by the template; it is never cut as
+        // text, since that would break its JSON, but its message contents are
+        // shortened to fit, and its output sized from what's left.
+        let mut options = options;
+        let (prompt, prompt_tokens, conversation) = match split_messages(prompt).filter(|_| tools.is_some()) {
+            Some(messages) => {
+                let (messages, prompt_tokens, available) = self.fitted_conversation(tools.as_deref(), messages, &options);
+                options.max_tokens = Some(available);
+                (prompt.to_string(), prompt_tokens, Some(messages))
+            }
+            None => {
+                let prompt = self.fit_prompt_for(prompt, &options);
+                let prompt_tokens = self.num_tokens(&prompt)?;
+                (prompt, prompt_tokens, None)
+            }
+        };
         tracing::info!(
             target: LOG_TARGET,
             "Generating response | prompt_tokens={prompt_tokens}{}",
@@ -714,18 +865,27 @@ impl BaseLLM for LlamaCpp {
             let guard = self.context_lock().lock();
             let (body, tools) = split_tools(prompt);
             let tools = tools.filter(|_| self.supports_native_tools());
-            // A tool conversation is rendered by the template as it is; it is
-            // never truncated, since a cut would break its JSON.
-            let conversation = split_messages(body).filter(|_| tools.is_some());
-            let body = if conversation.is_some() { body.to_string() } else { self.fit_prompt_for(body, &options) };
+            // A tool conversation is shortened to fit rather than cut as text
+            // (see `call_locked`).
+            let (body, prompt_tokens, conversation, available_tokens) =
+                match split_messages(body).filter(|_| tools.is_some()) {
+                    Some(messages) => {
+                        let (messages, prompt_tokens, available) =
+                            self.fitted_conversation(tools.as_deref(), messages, &options);
+                        (body.to_string(), prompt_tokens, Some(messages), available)
+                    }
+                    None => {
+                        let body = self.fit_prompt_for(body, &options);
+                        let available = options.max_tokens.unwrap_or_else(|| self.get_available_tokens(&body));
+                        (body.clone(), self.num_tokens(&body).unwrap_or(0), None, available)
+                    }
+                };
             tracing::info!(
                 target: LOG_TARGET,
-                "Generating response | prompt_tokens={}{}",
-                self.num_tokens(&body).unwrap_or(0),
+                "Generating response | prompt_tokens={prompt_tokens}{}",
                 tools.as_ref().map(|t| format!(" tools={}", t.len())).unwrap_or_default()
             );
             let messages = self.create_messages_from_prompt(&body);
-            let available_tokens = options.max_tokens.unwrap_or_else(|| self.get_available_tokens(&body));
             let chunks = {
                 let _override = self.thinking_override(Some(Self::requested_thinking(&options)));
                 let _budget = self.thinking_for_budget(Some(available_tokens));
