@@ -1,4 +1,4 @@
-.PHONY: help install build build-speech fetch-speech run run-debug run-timing timing-summary run-single run-debug-single run-local test test-unit test-api test-cov build-binary check-apple-symbols sign notarize archive archive-zip clean clean-server clean-actions
+.PHONY: help install build build-speech fetch-speech run run-debug run-timing timing-summary run-single run-debug-single run-local test test-unit test-api test-cov build-binary check-apple-symbols upload-voice-model sign notarize archive archive-zip clean clean-server clean-actions
 
 UNAME_S := $(shell uname -s)
 DIST_DIR := dist/slp
@@ -302,6 +302,25 @@ define BUNDLE_VOICE_MODEL
 	fi
 endef
 
+# Upload the read-aloud files a packaged build bundles to our bucket, where
+# SPEECH_MODEL_BASE_URL serves them, so builds and apps fetch them from us
+# first.  Each is fetched and checked as BUNDLE_VOICE_MODEL does.  Needs the
+# aws CLI with R2's AWS_ACCESS_KEY_ID, AWS_SECRET_ACCESS_KEY and
+# AWS_ENDPOINT_URL set, as the release job has them; DRY_RUN=1 only lists.
+R2_BUCKET ?= smartloop-releases
+upload-voice-model: REQUIRE_VOICE_MODEL = 1
+upload-voice-model:
+	$(BUNDLE_VOICE_MODEL)
+	@for entry in $(foreach f,$(VOICE_MODEL_FILES),'$(f)'); do \
+		name=$${entry%%|*}; \
+		if [ -n "$(DRY_RUN)" ]; then \
+			echo "would upload $(SPEECH_CACHE_DIR)/$$name to s3://$(R2_BUCKET)/speech/$$name"; \
+		else \
+			aws s3 cp "$(SPEECH_CACHE_DIR)/$$name" "s3://$(R2_BUCKET)/speech/$$name" \
+				--cache-control "public, max-age=31536000, immutable" --no-progress || exit 1; \
+		fi; \
+	done
+
 help:
 	@echo "Available targets:"
 	@echo ""
@@ -317,6 +336,7 @@ help:
 	@echo "  run-local       - Start the agent against the local API (http://localhost:8888)"
 	@echo "  test            - Check slp --help, then run the full test suite (cargo test)"
 	@echo "  build-speech    - Release build of slp-speech, the speech program slp starts (Whisper + Kokoro)"
+	@echo "  upload-voice-model - Upload the bundled Kokoro files to R2 (speech/); DRY_RUN=1 lists them"
 	@echo "  fetch-speech    - Download slp-speech from release SPEECH_RELEASE on dl.smartloop.ai (default: install.sh's)"
 	@echo "  clean           - Remove cargo build output, dist/ and archives"
 	@echo ""
