@@ -194,6 +194,9 @@ pub trait ChatService: Send + Sync {
     /// `ModelService.announce_response_model`.
     fn announce_response_model(&self, capability: Option<&str>);
     /// `ModelService.append_to_session`.
+    /// Keep `session_id`'s conversation in `dir` (see
+    /// [`ConversationStore::place`](crate::ConversationStore::place)).
+    fn place_session(&self, _session_id: &str, _dir: &str) {}
     fn append_to_session(
         &self,
         session_id: &str,
@@ -409,6 +412,9 @@ impl ChatService for ModelService {
     }
     fn announce_response_model(&self, capability: Option<&str>) {
         ModelService::announce_response_model(self, capability)
+    }
+    fn place_session(&self, session_id: &str, dir: &str) {
+        ModelService::place_session(self, session_id, dir)
     }
     fn append_to_session(
         &self,
@@ -2246,6 +2252,16 @@ pub fn known_project(project_id: Option<&str>, model_service: &dyn ChatService) 
 pub fn bind_request_project(request: &ChatCompletionRequest, model_service: &dyn ChatService) {
     if let Some(project_id) = request_project(request, model_service) {
         let _token = set_active_project(Some(&project_id));
+    }
+}
+
+/// Keep the request's session where the client asked, before its history
+/// is read: without a `conversation_dir` it stays in the framework's home.
+pub fn place_conversation(request: &ChatCompletionRequest, model_service: &dyn ChatService) {
+    let session = request.session_id.as_deref().filter(|s| !s.is_empty());
+    let dir = request.conversation_dir.as_deref().filter(|d| !d.is_empty());
+    if let (Some(session), Some(dir)) = (session, dir) {
+        model_service.place_session(session, dir);
     }
 }
 
@@ -4670,6 +4686,7 @@ pub async fn create_chat_completion_with(
     // Bind before anything resolves a project.  The binding covers this
     // handler; the streaming body carries its own (see `stream_chunks`).
     let binding = request_project(&request, &*model_service);
+    place_conversation(&request, &*model_service);
     scope_project(binding, async move {
         if !model_service.is_loaded() {
             tracing::info!(target: LOG_TARGET, "Model not loaded, attempting automatic reload...");

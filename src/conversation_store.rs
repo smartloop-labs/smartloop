@@ -5,10 +5,19 @@
 //! JSON-encoded `{"role": ..., "content": ...}` message.  Serialization and
 //! deserialization are intentionally trivial so the file can be inspected or
 //! replayed with any JSON tool.
+//!
+//! A client may keep a session somewhere of its own instead, such as a
+//! project's `.docent/conversations/`, so the people sharing the project
+//! share its conversations too: see [`ConversationStore::place`].  The
+//! session then lives there alone, never in both places.
 
+use std::collections::HashMap;
 use std::fs::{self, OpenOptions};
 use std::io::{BufRead, BufReader, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use parking_lot::RwLock;
 
 use serde::{Deserialize, Serialize};
 
@@ -36,6 +45,8 @@ impl MessageInput {
 #[derive(Debug, Clone)]
 pub struct ConversationStore {
     dir: PathBuf,
+    /// Sessions a client keeps in a folder of its own, by session id.
+    placed: Arc<RwLock<HashMap<String, PathBuf>>>,
 }
 
 impl ConversationStore {
@@ -43,11 +54,45 @@ impl ConversationStore {
     pub fn new(home_dir: &str) -> std::io::Result<Self> {
         let dir = PathBuf::from(home_dir).join("conversations");
         fs::create_dir_all(&dir)?;
-        Ok(ConversationStore { dir })
+        Ok(ConversationStore { dir, placed: Arc::default() })
     }
 
     fn path(&self, session_id: &str) -> PathBuf {
-        self.dir.join(format!("{session_id}.jsonl"))
+        let file = format!("{session_id}.jsonl");
+        match self.placed.read().get(session_id) {
+            Some(dir) => dir.join(file),
+            None => self.dir.join(file),
+        }
+    }
+
+    /// Keep `session_id` in `dir` from now on rather than in the home's
+    /// `conversations/`.  A session already kept in the home moves there, so
+    /// it is never in both; one already in `dir` stays as it is.
+    ///
+    /// `dir` must be absolute, and the session id a plain file name.
+    pub fn place(&self, session_id: &str, dir: &Path) -> std::io::Result<()> {
+        let invalid = |what: String| std::io::Error::new(std::io::ErrorKind::InvalidInput, what);
+        if !dir.is_absolute() {
+            return Err(invalid(format!("conversation folder is not absolute: {}", dir.display())));
+        }
+        if !is_file_name(session_id) {
+            return Err(invalid(format!("session id is not a file name: {session_id}")));
+        }
+        if self.placed.read().get(session_id).is_some_and(|d| d == dir) {
+            return Ok(());
+        }
+        fs::create_dir_all(dir)?;
+        let from = self.path(session_id);
+        let to = dir.join(format!("{session_id}.jsonl"));
+        if from != to && from.exists() && !to.exists() {
+            // A rename fails across file systems: copy it over, then remove it.
+            if fs::rename(&from, &to).is_err() {
+                fs::copy(&from, &to)?;
+                fs::remove_file(&from)?;
+            }
+        }
+        self.placed.write().insert(session_id.to_string(), dir.to_path_buf());
+        Ok(())
     }
 
     /// Return all messages for `session_id`; empty when no file exists.
@@ -98,7 +143,69 @@ impl ConversationStore {
     }
 }
 
+/// Whether `name` names a file in a folder, and nothing beyond it.
+fn is_file_name(name: &str) -> bool {
+    !name.is_empty() && !name.starts_with('.') && name.chars().all(|c| c.is_ascii_alphanumeric() || "-_.".contains(c))
+}
+
 /// `model_dump_json()`: compact JSON with `None` fields as `null`.
 fn to_json(message: &MessageInput) -> std::io::Result<String> {
     serde_json::to_string(message).map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn store() -> (tempfile::TempDir, ConversationStore) {
+        let home = tempfile::tempdir().unwrap();
+        let store = ConversationStore::new(home.path().to_str().unwrap()).unwrap();
+        (home, store)
+    }
+
+    #[test]
+    fn a_placed_session_is_kept_in_its_folder() {
+        let (home, store) = store();
+        let project = tempfile::tempdir().unwrap();
+        let dir = project.path().join(".docent/conversations");
+        store.place("s1", &dir).unwrap();
+        store.append("s1", &MessageInput::new("user", "hi")).unwrap();
+        assert!(dir.join("s1.jsonl").exists());
+        assert!(!home.path().join("conversations/s1.jsonl").exists());
+        assert_eq!(store.load("s1").unwrap(), vec![MessageInput::new("user", "hi")]);
+        // Others stay in the home.
+        store.append("s2", &MessageInput::new("user", "yo")).unwrap();
+        assert!(home.path().join("conversations/s2.jsonl").exists());
+    }
+
+    #[test]
+    fn placing_a_session_moves_it_out_of_the_home() {
+        let (home, store) = store();
+        store.append("s1", &MessageInput::new("user", "before")).unwrap();
+        let project = tempfile::tempdir().unwrap();
+        store.place("s1", project.path()).unwrap();
+        store.append("s1", &MessageInput::new("assistant", "after")).unwrap();
+        assert!(!home.path().join("conversations/s1.jsonl").exists());
+        let messages = store.load("s1").unwrap();
+        assert_eq!(messages.iter().map(|m| m.content.as_str()).collect::<Vec<_>>(), ["before", "after"]);
+    }
+
+    #[test]
+    fn a_session_already_in_its_folder_is_left_as_it_is() {
+        let (home, store) = store();
+        let project = tempfile::tempdir().unwrap();
+        fs::write(project.path().join("s1.jsonl"), "{\"role\":\"user\",\"content\":\"theirs\"}\n").unwrap();
+        fs::write(home.path().join("conversations/s1.jsonl"), "{\"role\":\"user\",\"content\":\"mine\"}\n").unwrap();
+        store.place("s1", project.path()).unwrap();
+        assert_eq!(store.load("s1").unwrap()[0].content, "theirs");
+    }
+
+    #[test]
+    fn a_relative_folder_or_a_path_for_an_id_is_refused() {
+        let (_home, store) = store();
+        assert!(store.place("s1", Path::new("rel/dir")).is_err());
+        let project = tempfile::tempdir().unwrap();
+        assert!(store.place("../s1", project.path()).is_err());
+        assert!(store.place("a/b", project.path()).is_err());
+    }
 }

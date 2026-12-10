@@ -134,6 +134,11 @@ pub struct ChatCompletionRequest {
     /// `chat.summary` event: no request of its own once the task is over.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub task: Option<TaskSummaryRequest>,
+    /// An absolute folder to keep this session's conversation in, such as
+    /// a project's `.docent/conversations/`, instead of the framework's
+    /// home.  A session already kept in the home moves there.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub conversation_dir: Option<String>,
 }
 
 impl Default for ChatCompletionRequest {
@@ -156,6 +161,7 @@ impl Default for ChatCompletionRequest {
             tools: None,
             tool_choice: None,
             task: None,
+            conversation_dir: None,
         }
     }
 }
