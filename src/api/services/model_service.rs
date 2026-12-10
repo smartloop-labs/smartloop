@@ -922,6 +922,17 @@ impl ModelService {
 
     // ---------------------------------------------------------------- sessions
 
+    /// Keep `session_id`'s conversation in `dir` rather than in the home.
+    /// A session the store can't place stays where it was, in the home.
+    pub fn place_session(&self, session_id: &str, dir: &str) {
+        let store = self.conversation_store.read().clone();
+        if let Some(store) = store {
+            if let Err(e) = store.place(session_id, std::path::Path::new(dir)) {
+                tracing::warn!(target: LOG_TARGET, "Could not keep session {session_id} in {dir}: {e}");
+            }
+        }
+    }
+
     /// Load a session from the conversation store (empty without one).
     fn load_session(&self, session_id: &str) -> Vec<MessageInput> {
         let store = self.conversation_store.read().clone();
