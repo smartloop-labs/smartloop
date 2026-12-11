@@ -392,3 +392,39 @@ async fn test_init_load_stream_shows_public_name() {
     assert!(joined.contains("sl-mini"), "{joined}");
     assert!(!joined.contains("slp-orchestra-mini"), "{joined}");
 }
+
+// --------------------------------------------------------------------------
+// The catalog's display name on GET /v1/models rows
+// --------------------------------------------------------------------------
+
+/// The cloud catalog curates a display name per model.  A `ModelEntry` used
+/// to drop it, so Docent Studio fell back to a name derived from the id and
+/// showed "Qwen3.8 27B" as just "Qwen".
+#[test]
+fn test_a_catalog_row_keeps_its_display_name() {
+    use smartloop::api::routers::models::ModelEntry;
+
+    let entry: ModelEntry = serde_json::from_value(serde_json::json!({
+        "name": "qwen3.8-27b",
+        "model_id": "Qwen/Qwen3.8-27B",
+        "display_name": "Qwen3.8 27B",
+    }))
+    .unwrap();
+    assert_eq!(entry.display_name.as_deref(), Some("Qwen3.8 27B"));
+    let wire = serde_json::to_value(&entry).unwrap();
+    assert_eq!(wire["display_name"], "Qwen3.8 27B");
+}
+
+#[test]
+fn test_a_row_without_a_display_name_still_parses() {
+    use smartloop::api::routers::models::ModelEntry;
+
+    let entry: ModelEntry =
+        serde_json::from_value(serde_json::json!({"name": "x", "model_id": "y"})).unwrap();
+    assert_eq!(entry.display_name, None);
+    let entry: ModelEntry = serde_json::from_value(
+        serde_json::json!({"name": "x", "model_id": "y", "display_name": null}),
+    )
+    .unwrap();
+    assert_eq!(entry.display_name, None);
+}
