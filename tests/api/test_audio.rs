@@ -177,9 +177,12 @@ fn fake_model(id: &str, body: &[u8]) -> &'static speech::SpeechModel {
     Box::leak(Box::new(speech::SpeechModel {
         id: Box::leak(id.to_string().into_boxed_str()),
         label: "Fake",
+        kind: speech::Kind::Transcribe,
         file: Box::leak(format!("ggml-{id}.bin").into_boxed_str()),
+        url: "",
         bytes: body.len() as u64,
         sha256: Box::leak(hex::encode(Sha256::digest(body)).into_boxed_str()),
+        extras: &[],
     }))
 }
 
@@ -201,7 +204,7 @@ async fn test_a_download_is_kept_once_its_checksum_matches() {
     let model = fake_model("dl-ok", &body);
     let server = serving(model.file, body).await;
     let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
-    let url = format!("{}/{}", server.uri(), model.file);
+    let url = server.uri();
     let record = Arc::clone(&seen);
     let path = tokio::task::spawn_blocking(move || {
         speech::download_from(model, &[url], move |done, total| {
@@ -225,10 +228,7 @@ async fn test_a_file_that_does_not_match_is_dropped_for_the_next_source() {
     let model = fake_model("dl-mirror", &body);
     let bad = serving(model.file, vec![2u8; 4096]).await;
     let good = serving(model.file, body).await;
-    let sources = [
-        format!("{}/{}", bad.uri(), model.file),
-        format!("{}/{}", good.uri(), model.file),
-    ];
+    let sources = [bad.uri(), good.uri()];
     let path = tokio::task::spawn_blocking(move || speech::download_from(model, &sources, |_, _| {}))
         .await
         .unwrap()
@@ -242,7 +242,7 @@ async fn test_no_source_with_the_right_file_is_no_model_and_leaves_nothing() {
     let _home = speech_home();
     let model = fake_model("dl-none", b"the real thing");
     let bad = serving(model.file, b"something else".to_vec()).await;
-    let url = format!("{}/{}", bad.uri(), model.file);
+    let url = bad.uri();
     let result = tokio::task::spawn_blocking(move || speech::download_from(model, &[url], |_, _| {}))
         .await
         .unwrap();
@@ -263,7 +263,7 @@ async fn test_a_cancelled_download_stops_and_keeps_nothing() {
     let body = vec![3u8; 2_000_000];
     let model = fake_model("dl-cancel", &body);
     let server = serving(model.file, body).await;
-    let url = format!("{}/{}", server.uri(), model.file);
+    let url = server.uri();
     let result = tokio::task::spawn_blocking(move || {
         speech::download_from(model, &[url], |done, _| {
             if done > 0 {
@@ -282,7 +282,7 @@ async fn test_a_cancelled_download_stops_and_keeps_nothing() {
 #[serial]
 async fn test_the_models_on_offer_are_listed_smallest_first() {
     let _home = speech_home();
-    let response = get("/v1/audio/models").await;
+    let response = get("/v1/audio/models?kind=transcribe").await;
     assert_eq!(response.status_code(), 200);
     let models = response.json();
     let ids: Vec<&str> = models
@@ -364,4 +364,215 @@ async fn test_a_named_model_reaches_the_transcriber() {
     let response = get("/v1/audio/status?model=small").await;
     assert_eq!(response.status_code(), 200);
     assert_eq!(response.json()["model_ready"], true);
+}
+
+#[tokio::test]
+#[serial]
+async fn test_the_read_aloud_models_are_listed_by_their_kind() {
+    let _home = speech_home();
+    let response = get("/v1/audio/models?kind=speak").await;
+    let listed = response.json();
+    let models = listed.as_array().unwrap();
+    assert_eq!(models.len(), 2);
+    assert_eq!(models[0]["id"], "kokoro");
+    assert_eq!(models[0]["kind"], "speak");
+    assert_eq!(models[0]["default"], true);
+    // The network, both dictionaries and the voice.
+    assert_eq!(models[0]["bytes"], 86_033_585u64 + 3_000_469 + 3_099_517 + 28 * 522_240);
+    let voices = models[0]["voices"].as_array().unwrap();
+    assert_eq!(voices.len(), 28);
+    let heart = voices.iter().find(|v| v["id"] == "af_heart").unwrap();
+    assert_eq!(heart["name"], "Heart");
+    assert_eq!(heart["accent"], "american");
+    assert_eq!(heart["gender"], "female");
+    assert_eq!(heart["default"], true);
+    assert_eq!(voices.iter().filter(|v| v["default"] == true).count(), 1);
+    assert_eq!(models[1]["voices"].as_array().unwrap().len(), 28);
+    assert_eq!(models[1]["id"], "kokoro-hq");
+    assert_eq!(models[1]["default"], false);
+    assert_eq!(models[1]["bytes"], 325_532_232u64 + 3_000_469 + 3_099_517 + 28 * 522_240);
+
+    let response = get("/v1/audio/models").await;
+    let every = response.json();
+    assert_eq!(every.as_array().unwrap().len(), 5);
+    assert_eq!(get("/v1/audio/models?kind=sing").await.status_code(), 400);
+}
+
+/// Clears the read-aloud stand-in when a test ends.
+struct SpeakerStandIn;
+
+impl SpeakerStandIn {
+    /// Answers with a tenth of a second of quiet per character, a word at a
+    /// time.
+    fn quiet() -> Self {
+        speech::set_speaker(Some(Arc::new(|text: &str, on_chunk: &mut dyn FnMut(&[f32]) -> bool| {
+            for word in text.split_whitespace() {
+                if !on_chunk(&vec![0.0; word.chars().count() * 2_400]) {
+                    break;
+                }
+            }
+            Ok(())
+        })));
+        SpeakerStandIn
+    }
+
+    /// Reads without end until told to stop, then raises `stopped`.
+    fn endless(stopped: Arc<std::sync::atomic::AtomicBool>) -> Self {
+        speech::set_speaker(Some(Arc::new(move |_: &str, on_chunk: &mut dyn FnMut(&[f32]) -> bool| {
+            for _ in 0..100_000 {
+                if !on_chunk(&[0.0; 2_400]) {
+                    stopped.store(true, std::sync::atomic::Ordering::SeqCst);
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            Ok(())
+        })));
+        SpeakerStandIn
+    }
+}
+
+impl Drop for SpeakerStandIn {
+    fn drop(&mut self) {
+        speech::set_speaker(None);
+    }
+}
+
+async fn speak(body: Value) -> (u16, Option<String>, Vec<u8>) {
+    let request = Request::builder()
+        .method(Method::POST)
+        .uri("/v1/audio/speech")
+        .header("content-type", "application/json")
+        .body(Body::from(body.to_string()))
+        .unwrap();
+    let response = smartloop::api::app()
+        .oneshot(request)
+        .await
+        .expect("the app answers");
+    let status = response.status().as_u16();
+    let kind = response
+        .headers()
+        .get("content-type")
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_string);
+    let bytes = response.into_body().collect().await.unwrap().to_bytes();
+    (status, kind, bytes.to_vec())
+}
+
+#[tokio::test]
+#[serial]
+async fn test_text_is_read_aloud_into_a_wav_file() {
+    let _stand_in = SpeakerStandIn::quiet();
+    let (status, kind, body) = speak(serde_json::json!({"input": "Hello."})).await;
+    assert_eq!(status, 200);
+    assert_eq!(kind.as_deref(), Some("audio/wav"));
+    assert_eq!(&body[..4], b"RIFF");
+    // Six characters at 24 kHz, 16-bit, after the 44-byte header.
+    assert_eq!(body.len(), 44 + 6 * 2_400 * 2);
+}
+
+#[tokio::test]
+#[serial]
+async fn test_what_cannot_be_read_aloud_says_why() {
+    let _stand_in = SpeakerStandIn::quiet();
+    let (status, _, _) = speak(serde_json::json!({"input": "   "})).await;
+    assert_eq!(status, 400);
+    let (status, _, _) = speak(serde_json::json!({"input": "Hi.", "voice": "nobody"})).await;
+    assert_eq!(status, 400);
+    let (status, _, _) = speak(serde_json::json!({"input": "Hi.", "model": "base"})).await;
+    assert_eq!(status, 404);
+    let (status, _, _) = speak(serde_json::json!({"input": "Hi.", "model": "huge"})).await;
+    assert_eq!(status, 404);
+}
+
+/// Every file of `model` in the download cache, at its listed size (sparse).
+fn pretend_downloaded(model: &speech::SpeechModel) -> Vec<std::path::PathBuf> {
+    model
+        .files()
+        .iter()
+        .map(|part| {
+            let path = speech::cached_path(&speech::SpeechModel { file: part.file, ..*model }).unwrap();
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::File::create(&path).unwrap().set_len(part.bytes).unwrap();
+            path
+        })
+        .collect()
+}
+
+#[tokio::test]
+#[serial]
+async fn test_removing_one_kokoro_keeps_what_the_other_shares() {
+    let _home = speech_home();
+    let kokoro = speech::find_model(Some("kokoro")).unwrap();
+    let hq = speech::find_model(Some("kokoro-hq")).unwrap();
+    let standard = pretend_downloaded(kokoro);
+    let full = pretend_downloaded(hq);
+
+    // The standard model is here, so only the full network goes.
+    let (status, _) = call(Method::DELETE, "/v1/audio/models/kokoro-hq").await;
+    assert_eq!(status, 200);
+    assert!(!full[0].exists());
+    assert!(standard.iter().all(|p| p.exists()));
+
+    // With neither left, the dictionaries and voice go too.
+    let (status, _) = call(Method::DELETE, "/v1/audio/models/kokoro").await;
+    assert_eq!(status, 200);
+    assert!(standard.iter().all(|p| !p.exists()));
+}
+
+#[tokio::test]
+#[serial]
+async fn test_pcm_is_streamed_a_piece_at_a_time() {
+    let _stand_in = SpeakerStandIn::quiet();
+    let (status, kind, body) = speak(serde_json::json!({"input": "Hello there.", "response_format": "pcm"})).await;
+    assert_eq!(status, 200);
+    assert_eq!(kind.as_deref(), Some("audio/pcm"));
+    // "Hello" and "there." at 24 kHz, 16-bit, with no header.
+    assert_eq!(body.len(), (5 + 6) * 2_400 * 2);
+}
+
+#[tokio::test]
+#[serial]
+async fn test_a_speed_or_format_not_taken_says_so() {
+    let _stand_in = SpeakerStandIn::quiet();
+    let (status, _, _) = speak(serde_json::json!({"input": "Hi.", "response_format": "mp3"})).await;
+    assert_eq!(status, 400);
+    let (status, _, _) = speak(serde_json::json!({"input": "Hi.", "speed": 5.0})).await;
+    assert_eq!(status, 400);
+    // OpenAI's range is taken, and so is its instructions field.
+    let (status, _, _) = speak(serde_json::json!({"input": "Hi.", "speed": 3.0, "instructions": "Cheerful."})).await;
+    assert_eq!(status, 200);
+}
+
+#[tokio::test]
+#[serial]
+async fn test_a_failure_before_the_first_sentence_is_an_error_not_a_stream() {
+    let _stand_in = SpeakerStandIn::quiet();
+    let (status, _, _) = speak(serde_json::json!({"input": "Hi.", "voice": "nobody", "response_format": "pcm"})).await;
+    assert_eq!(status, 400);
+}
+
+#[tokio::test]
+#[serial]
+async fn test_a_client_that_goes_stops_the_reading() {
+    let stopped = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let _stand_in = SpeakerStandIn::endless(Arc::clone(&stopped));
+    let request = Request::builder()
+        .method(Method::POST)
+        .uri("/v1/audio/speech")
+        .header("content-type", "application/json")
+        .body(Body::from(serde_json::json!({"input": "On and on.", "response_format": "pcm"}).to_string()))
+        .unwrap();
+    let response = smartloop::api::app().oneshot(request).await.expect("the app answers");
+    assert_eq!(response.status().as_u16(), 200);
+    let mut body = response.into_body();
+    assert!(body.frame().await.is_some(), "a first piece arrives");
+    drop(body);
+    for _ in 0..200 {
+        if stopped.load(std::sync::atomic::Ordering::SeqCst) {
+            return;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    panic!("the reading went on after the client left");
 }

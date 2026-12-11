@@ -30,6 +30,9 @@ env:
   # And the speech model, so voice input needs no download.  See
   # BUNDLE_SPEECH_MODEL in the Makefile.
   REQUIRE_SPEECH_MODEL: "1"
+  # And Kokoro, so replies are read aloud with no download.  See
+  # BUNDLE_VOICE_MODEL in the Makefile.
+  REQUIRE_VOICE_MODEL: "1"
 
 jobs:
   # Runs on every PR and branch push as well as on releases. Builds without
@@ -148,6 +151,9 @@ jobs:
           [ -z "$cuda" ] || { echo "FAIL: CUDA libs linked (expected Vulkan-only):"; echo "$cuda"; exit 1; }
           echo "OK: slp $VER, Vulkan backend present, loader bundled, no CUDA libs."
 
+      - name: Smoke test read aloud
+        run: bash scripts/smoke-read-aloud.sh dist/slp
+
       - name: Archive
         run: make archive
 
@@ -218,6 +224,9 @@ jobs:
           bad="$(otool -L dist/slp/slp | tail -n +2 | awk '{print $1}' | grep -Ev '^(/usr/lib/|/System/Library/|@executable_path/)' || true)"
           [ -z "$bad" ] || { echo "FAIL: slp links non-system libraries:"; echo "$bad"; exit 1; }
           echo "OK: slp $VER, Metal backend present, only system libraries linked."
+
+      - name: Smoke test read aloud
+        run: bash scripts/smoke-read-aloud.sh dist/slp
 
       # App Store review rejects binaries referencing the deprecated Accelerate
       # LAPACK symbols _dcabs1_/_lsame_/_xerbla_array__. Studio's Mac App Store
@@ -324,6 +333,9 @@ jobs:
           grep -aq ggml_vulkan dist/slp/slp.exe || { echo "FAIL: ggml-vulkan not compiled in — CPU-only build"; exit 1; }
           [ -f dist/slp/vulkan-1.dll ] || { echo "FAIL: vulkan-1.dll (Vulkan loader) not bundled next to slp.exe"; exit 1; }
           echo "OK: slp $VER, Vulkan backend present, loader bundled."
+
+      - name: Smoke test read aloud
+        run: bash scripts/smoke-read-aloud.sh dist/slp
 
       # Authenticode-sign before archiving so the zip and its checksum cover the
       # signed binaries. This is the Windows counterpart of the macOS sign +

@@ -115,6 +115,11 @@ pub struct AppSettings {
     /// and `"1h"` are accepted too).  `0` initializes every call; a negative
     /// value never expires a session.
     pub mcp_keep_alive: i64,
+    /// `SLP_SPEECH_KEEP_ALIVE` — how long `slp-speech` (speech to text, and
+    /// reading aloud) stays loaded after it was last used, in seconds
+    /// (`"30s"`, `"5m"` and `"1h"` are accepted too).  `0` stops it as soon
+    /// as a request completes; a negative value keeps it until shutdown.
+    pub speech_keep_alive: i64,
     /// `SLP_DOC_EXTRACT_MAX_CHARS` — hard cap on fan-out extraction chars; 0 = derive.
     pub doc_extract_max_chars: i64,
     /// `SLP_EMBEDDING_DEVICE` — `"auto"` (GPU offload) or `"cpu"`.
@@ -213,6 +218,7 @@ impl AppSettings {
             llm_batch_reserve_gb: 3.0,
             model_keep_alive: 300,
             mcp_keep_alive: 300,
+            speech_keep_alive: 300,
             doc_extract_max_chars: 0,
             embedding_device: "auto".to_string(),
             embedding_gguf_repo: "gpustack/bge-m3-GGUF".to_string(),
@@ -290,6 +296,7 @@ impl AppSettings {
             llm_batch_reserve_gb: r.float("slp_llm_batch_reserve_gb", d.llm_batch_reserve_gb)?,
             model_keep_alive: r.duration_secs("slp_model_keep_alive", d.model_keep_alive)?,
             mcp_keep_alive: r.duration_secs("slp_mcp_keep_alive", d.mcp_keep_alive)?,
+            speech_keep_alive: r.duration_secs("slp_speech_keep_alive", d.speech_keep_alive)?,
             doc_extract_max_chars: r.int("slp_doc_extract_max_chars", d.doc_extract_max_chars)?,
             embedding_device: r.string("slp_embedding_device", d.embedding_device)?,
             embedding_gguf_repo: r.string("slp_embedding_gguf_repo", d.embedding_gguf_repo)?,

@@ -13,12 +13,19 @@
 //! Each takes the Whisper model to use (`model`, the default when left out).
 //! `/v1/audio/models` lists the ones on offer; a larger one is downloaded
 //! with progress, cancelled, or removed again there.
+//!
+//! `POST /v1/audio/speech` reads text aloud (Kokoro), in the shape of
+//! OpenAI's endpoint of the same name: a WAV file, or raw PCM streamed a
+//! sentence at a time.  Its models
+//! are listed beside Whisper's with `kind` "speak" (`?kind=` filters), and are
+//! prepared, downloaded and removed by the same routes.
 
 use std::time::{Duration, Instant};
 
 use axum::extract::multipart::MultipartRejection;
 use axum::extract::{DefaultBodyLimit, Multipart, Path, Query};
-use axum::response::Response;
+use axum::http::header;
+use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post};
 use axum::{Json, Router};
 use serde::{Deserialize, Serialize};
@@ -26,7 +33,7 @@ use parking_lot::Mutex;
 use serde_json::json;
 
 use crate::config::AppSettings;
-use crate::speech::{self, ModelInfo, SpeechError};
+use crate::speech::{self, Kind, ModelInfo, SpeechError};
 
 use super::_errors::{HTTPException, read_form, run_blocking};
 use super::init::{sse_event, sse_response};
@@ -60,12 +67,40 @@ pub struct ModelQuery {
     pub model: Option<String>,
 }
 
+/// Which models to list.
+#[derive(Debug, Clone, Deserialize, Default, utoipa::IntoParams)]
+#[into_params(parameter_in = Query)]
+pub struct ModelsQuery {
+    /// `transcribe` (Whisper) or `speak` (read aloud); every kind when left out.
+    pub kind: Option<String>,
+}
+
+/// What to read aloud.
+#[derive(Debug, Clone, Deserialize, utoipa::ToSchema)]
+pub struct SpeechRequest {
+    /// The text, plain (no markdown).
+    pub input: String,
+    /// A model id of kind `speak`; the default when left out.
+    pub model: Option<String>,
+    /// A voice of that model; its default when left out.
+    pub voice: Option<String>,
+    /// 0.25 to 4, as OpenAI takes it; Kokoro reads between 0.5 and 2, so
+    /// it is held to that.  1 when left out.
+    pub speed: Option<f32>,
+    /// `wav` (the default): a whole 16-bit mono WAV file at 24 kHz.  `pcm`:
+    /// the same samples raw (16-bit little endian), streamed a sentence at a
+    /// time, so playing can start before the rest is made.
+    pub response_format: Option<String>,
+}
+
 /// A speech model on offer and where it stands on this machine.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, utoipa::ToSchema)]
 pub struct SpeechModelResponse {
     pub id: String,
     pub label: String,
-    /// Download size.
+    /// `transcribe` or `speak`.
+    pub kind: String,
+    /// Download size, every file together.
     pub bytes: u64,
     /// On disk, ready to use.
     pub downloaded: bool,
@@ -74,6 +109,23 @@ pub struct SpeechModelResponse {
     pub downloading: bool,
     /// Used when no model is named.
     pub default: bool,
+    /// What a `speak` model can read with; empty for `transcribe`.
+    #[serde(default)]
+    pub voices: Vec<VoiceResponse>,
+}
+
+/// A voice of a read-aloud model.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, utoipa::ToSchema)]
+pub struct VoiceResponse {
+    /// What `voice` takes in `POST /v1/audio/speech`.
+    pub id: String,
+    pub name: String,
+    /// `american` or `british`.
+    pub accent: String,
+    /// `female` or `male`.
+    pub gender: String,
+    /// Used when no voice is named.
+    pub default: bool,
 }
 
 impl From<ModelInfo> for SpeechModelResponse {
@@ -81,11 +133,22 @@ impl From<ModelInfo> for SpeechModelResponse {
         SpeechModelResponse {
             id: info.model.id.to_string(),
             label: info.model.label.to_string(),
-            bytes: info.model.bytes,
+            kind: info.model.kind.as_str().to_string(),
+            bytes: info.model.total_bytes(),
             downloaded: info.downloaded,
             bundled: info.bundled,
             downloading: info.downloading,
-            default: info.model.id == speech::DEFAULT_MODEL,
+            default: info.model.id == info.model.kind.default_model(),
+            voices: speech::voices(info.model)
+                .into_iter()
+                .map(|v| VoiceResponse {
+                    id: v.id.to_string(),
+                    name: v.name(),
+                    accent: v.accent.to_string(),
+                    gender: v.gender.to_string(),
+                    default: v.id == speech::DEFAULT_VOICE,
+                })
+                .collect(),
         }
     }
 }
@@ -94,6 +157,7 @@ impl From<ModelInfo> for SpeechModelResponse {
 pub fn router() -> Router {
     Router::new()
         .route("/v1/audio/transcriptions", post(create_transcription))
+        .route("/v1/audio/speech", post(create_speech))
         .route("/v1/audio/status", get(get_audio_status))
         .route("/v1/audio/prepare", post(prepare_audio))
         .route("/v1/audio/models", get(list_speech_models))
@@ -107,12 +171,12 @@ pub fn router() -> Router {
 
 fn failure(err: SpeechError) -> HTTPException {
     let status = match err {
-        SpeechError::BadAudio(_) => 400,
+        SpeechError::BadAudio(_) | SpeechError::BadText(_) => 400,
         SpeechError::UnknownModel(_) => 404,
         SpeechError::Conflict(_) => 409,
         SpeechError::Cancelled => 499,
         SpeechError::NotInstalled | SpeechError::NoModel => 503,
-        SpeechError::Failed(_) => {
+        SpeechError::Failed(_) | SpeechError::SpeakFailed(_) => {
             tracing::error!(target: LOGGER, "{err}");
             500
         }
@@ -144,6 +208,75 @@ pub async fn create_transcription(
     result
         .map(|text| Json(TranscriptionResponse { text }))
         .map_err(failure)
+}
+
+/// `POST /v1/audio/speech` — text read aloud.
+#[utoipa::path(
+    post,
+    path = "/v1/audio/speech",
+    tag = "audio",
+    summary = "Read text aloud",
+    description = "JSON with `input` (plain text) and optionally `model` (kind `speak`), `voice`, `speed` (0.25 to 4) and `response_format`. `wav` (the default) answers with a 16-bit mono WAV file at 24 kHz; `pcm` streams the same samples raw (16-bit little endian) a sentence at a time, and closing the connection stops the reading. OpenAI's `instructions` is accepted and ignored. The model is downloaded first if it isn't here. Runs on this machine.",
+    request_body = SpeechRequest,
+    responses((status = 200, description = "A WAV file, or raw PCM", content_type = "audio/wav"), (status = 400, description = "Nothing to read, too long, no such voice, or a speed or format not taken"), (status = 404, description = "No such model"), (status = 500, description = "Server error"), (status = 503, description = "Reading aloud is not available"))
+)]
+pub async fn create_speech(Json(request): Json<SpeechRequest>) -> Result<Response, HTTPException> {
+    let speed = request.speed.unwrap_or(1.0);
+    if !(0.25..=4.0).contains(&speed) {
+        return Err(HTTPException::new(400, "speed must be between 0.25 and 4."));
+    }
+    match request.response_format.as_deref().map(str::trim).unwrap_or("wav") {
+        "" | "wav" => {
+            let samples = run_blocking(move || {
+                speech::synthesize(&request.input, request.model.as_deref(), request.voice.as_deref(), speed)
+            })
+            .await?
+            .map_err(failure)?;
+            let wav = speech::encode_wav(&samples, speech::VOICE_SAMPLE_RATE);
+            Ok(([(header::CONTENT_TYPE, "audio/wav")], wav).into_response())
+        }
+        "pcm" => stream_pcm(request, speed).await,
+        _ => Err(HTTPException::new(400, "Supported formats: wav, pcm.")),
+    }
+}
+
+/// The reading as raw PCM, each sentence sent as soon as it is made.  A
+/// failure before the first is answered as an error; one after it ends the
+/// stream.  When the client goes, the next sentence finds no one to send to,
+/// and the reading stops there.
+async fn stream_pcm(request: SpeechRequest, speed: f32) -> Result<Response, HTTPException> {
+    let (sender, mut chunks) = tokio::sync::mpsc::channel::<Result<bytes::Bytes, SpeechError>>(16);
+    tokio::task::spawn_blocking(move || {
+        let outcome = speech::synthesize_each(
+            &request.input,
+            request.model.as_deref(),
+            request.voice.as_deref(),
+            speed,
+            &mut |samples| sender.blocking_send(Ok(speech::encode_pcm16(samples).into())).is_ok(),
+        );
+        if let Err(e) = outcome {
+            let _ = sender.blocking_send(Err(e));
+        }
+    });
+    let first = match chunks.recv().await {
+        Some(Ok(first)) => first,
+        Some(Err(e)) => return Err(failure(e)),
+        None => return Err(HTTPException::new(500, "The reply could not be read aloud.")),
+    };
+    let body = async_stream::stream! {
+        yield Ok::<_, SpeechError>(first);
+        while let Some(chunk) = chunks.recv().await {
+            if let Err(e) = &chunk {
+                tracing::error!(target: LOGGER, "{e}");
+            }
+            let failed = chunk.is_err();
+            yield chunk;
+            if failed {
+                break;
+            }
+        }
+    };
+    Ok(([(header::CONTENT_TYPE, "audio/pcm")], axum::body::Body::from_stream(body)).into_response())
 }
 
 /// `GET /v1/audio/status` — whether speech can be transcribed here.
@@ -196,16 +329,25 @@ pub async fn prepare_audio(
     path = "/v1/audio/models",
     tag = "audio",
     summary = "List speech models",
-    description = "Smallest first; the default ships with the app.",
-    responses((status = 200, description = "OK", body = Vec<SpeechModelResponse>), (status = 500, description = "Server error"))
+    description = "Smallest first within each kind; the default of each kind ships with the app. `kind` filters to `transcribe` or `speak`.",
+    params(ModelsQuery),
+    responses((status = 200, description = "OK", body = Vec<SpeechModelResponse>), (status = 400, description = "No such kind"), (status = 500, description = "Server error"))
 )]
-pub async fn list_speech_models() -> Result<Json<Vec<SpeechModelResponse>>, HTTPException> {
-    let models = run_blocking(speech::models).await?;
+pub async fn list_speech_models(
+    Query(query): Query<ModelsQuery>,
+) -> Result<Json<Vec<SpeechModelResponse>>, HTTPException> {
+    let kind = match query.kind.as_deref().map(str::trim).filter(|k| !k.is_empty()) {
+        None => None,
+        Some(k) => Some(Kind::parse(k).ok_or_else(|| {
+            HTTPException::new(400, format!("There is no kind of speech model called {k}."))
+        })?),
+    };
+    let models = run_blocking(move || speech::models(kind)).await?;
     Ok(Json(models.into_iter().map(Into::into).collect()))
 }
 
 fn model_response(id: &str) -> Option<SpeechModelResponse> {
-    speech::models()
+    speech::models(None)
         .into_iter()
         .find(|m| m.model.id == id)
         .map(Into::into)
@@ -250,7 +392,7 @@ pub async fn download_speech_model(Path(id): Path<String>) -> Result<Response, H
 
     let stream = async_stream::stream! {
         yield sse_event(
-            &json!({"status": "downloading", "downloaded": 0, "total": model.bytes, "percent": 0.0}),
+            &json!({"status": "downloading", "downloaded": 0, "total": model.total_bytes(), "percent": 0.0}),
             "progress",
         );
         loop {
