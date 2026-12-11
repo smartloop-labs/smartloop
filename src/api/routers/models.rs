@@ -464,6 +464,11 @@ pub struct ModelEntry {
     pub model_id: String,
     #[serde(default)]
     pub size: Option<String>,
+    /// The catalog's curated name ("Qwen3.8 27B"), passed through for the
+    /// picker to lead with.  `None` when the catalog sends none; clients then
+    /// derive a name from `name`.
+    #[serde(default)]
+    pub display_name: Option<String>,
     #[serde(default)]
     pub description: Option<String>,
     #[serde(default, deserialize_with = "tolerate_unknown_access_level")]
